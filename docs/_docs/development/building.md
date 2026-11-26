@@ -47,7 +47,8 @@ Stoolap uses Cargo features to enable optional functionality. The default featur
 |---------|:-------:|-------------|
 | `cli` | Yes | Command-line interface with interactive REPL, requires `clap`, `rustyline`, `comfy-table`, `dirs` |
 | `parallel` | Yes | Multi-threaded query execution via Rayon (filter, join, sort, distinct) |
-| `wasm` | No | WebAssembly build mode. Excludes parallel execution and file persistence |
+| `wasm` | No | WebAssembly build mode. Excludes parallel execution; on `wasm32-unknown-unknown` a database persists to the browser's origin private file system (OPFS) |
+| `zstd` | No | Read and write cold volume files compressed with zstd (pure Rust, `ruzstd`), selected with `volume_codec=zstd` |
 | `ffi` | No | C FFI layer for language bindings. Produces `libstoolap.{so,dylib,dll}` with `include/stoolap.h` |
 | `jemalloc` | Yes | Use [stoolap-jemalloc](https://github.com/stoolap/stoolap-jemalloc), a jemalloc-style allocator in pure Rust, as the global allocator. Turn it off with `default-features = false` to keep your own allocator |
 | `heap-profile` | No | Turn on stoolap-jemalloc's sampling heap profiler, for `PRAGMA heap_profile`. Includes `jemalloc` |
@@ -135,8 +136,10 @@ wasm-pack build --target bundler --no-default-features --features wasm
 
 ### WASM-Specific Notes
 
-- The `wasm` feature disables `parallel` and file persistence
-- All data is in-memory only (lost on page reload)
+- The `wasm` feature disables `parallel`; there are no background threads
+- `new StoolapDB()` is in memory (lost on page reload); `StoolapDB.openOpfs` persists to the origin private file system and runs in a dedicated worker only
+- Add `zstd` (`--features wasm,zstd`) to read and write zstd-compressed volumes, for example to import a database a native build compressed with zstd
+- The `wasm` cargo profile (`wasm-pack build --profile wasm ...`) optimizes for size (`opt-level = "z"`, fat LTO)
 - Uses `web-time` for timestamp support instead of `std::time`
 - Random number generation uses the browser's crypto API via `getrandom`
 - Published as the `stoolap` npm package with TypeScript definitions

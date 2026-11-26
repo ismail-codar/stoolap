@@ -64,10 +64,14 @@ See [Upsert]({{ '/docs/sql-features/on-duplicate-key-update/' | relative_url }})
 
 | Feature | Status |
 |---------|--------|
-| File persistence | Not available (in-memory only, data lost on page reload) |
-| Background threads | Not available (no parallel execution, no automatic cleanup) |
+| File persistence | Only through `StoolapDB.openOpfs`, in the browser's origin private file system; `new StoolapDB()` is in memory and loses its data on page reload |
+| Where a persistent database runs | A dedicated worker only (it needs `FileSystemSyncAccessHandle`); another context fails with code `unsupported` |
+| Concurrent access | One tab or worker per database; a second one fails with code `in_use` until the first closes it |
+| Storage eviction | The browser may evict the origin's storage unless `StoolapDB.persist()` is granted |
+| Files | A database has a fixed pool of slots, each holding one file (`capacity`, default 64); a write that needs a file with no free slot fails with `capacity_exhausted` until `reserve()` adds slots |
+| Background threads | Not available (no parallel execution, no periodic checkpoint or automatic cleanup); a commit that passes `hot_max_rows` or `hot_max_bytes` seals the hot rows on the committing thread |
 | Cleanup | Manual only (use `VACUUM` or `PRAGMA vacuum`) |
-| WAL / Snapshots | Not available (no crash recovery needed) |
+| WAL | Used by databases in OPFS; with `sync: "normal"` it is synced only at schema changes, checkpoints, `close()` and `flush()`; in-memory databases have none |
 
 See [WebAssembly]({{ '/docs/drivers/wasm/' | relative_url }}) for WASM usage.
 

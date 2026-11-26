@@ -227,7 +227,8 @@ See [Vector Search](https://stoolap.io/docs/data-types/vector-search/) and [Sema
 Stoolap uses a hot/cold volume storage architecture inspired by Apache Iceberg and Delta Lake:
 
 - **Hot buffer**: in-memory MVCC store with WAL for active writes
-- **Cold volumes**: immutable columnar files with zone maps, bloom filters, dictionary encoding, and LZ4 compression
+- **Cold volumes**: immutable columnar files with zone maps, bloom filters, dictionary encoding, and LZ4 compression (zstd with the `zstd` feature)
+- **Browser persistence**: the WASM build can keep a database in the browser's origin private file system (OPFS)
 - **Adaptive compaction**: background thread merges cold volumes with size-aware, fully dynamic merge strategy
 - **Crash recovery**: atomic manifest writes, fsync-before-rename, WAL replay from checkpoint LSN
 - **Column pruning**: cold scans materialize only columns referenced by filters and projections

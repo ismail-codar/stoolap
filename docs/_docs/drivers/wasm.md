@@ -69,7 +69,26 @@ class StoolapDB {
   execute(sql: string): string;
   execute_batch(sql: string): string;
   version(): string;
+  checkpoint(): void;
+  flush(): void;
+  close(): void;
   free(): void;
+
+  // Origin private file system (dedicated worker only)
+  static openOpfs(name: string, options?: OpfsOptions): Promise<StoolapDB>;
+  static importFiles(name: string, files: { path: string; data: Uint8Array }[], options?: OpfsOptions): Promise<void>;
+  static remove(name: string): Promise<void>;
+  static persist(): Promise<boolean>;
+  exportFiles(): { path: string; data: Uint8Array }[];
+  freeSlots(): number | undefined;
+  reserve(more: number): Promise<number | undefined>;
+}
+
+interface OpfsOptions {
+  capacity?: number;           // slots, 1 to 65536 (default 64)
+  sync?: "full" | "normal" | "none";  // default "normal"
+  codec?: "lz4" | "zstd";      // codec of new volumes
+  checkpointOnClose?: boolean; // default true
 }
 ```
 
@@ -114,6 +133,18 @@ console.log(db.version()); // "0.5.0"
 #### `free()`
 
 Releases the WASM memory associated with this database instance. The instance must not be used after calling `free()`. Also available as `Symbol.dispose` for use with `using` declarations.
+
+#### `checkpoint()`
+
+Seals every committed row into volumes and cuts the log behind them. Not allowed inside a transaction.
+
+#### `flush()`
+
+Makes every commit that returned durable. With `sync: "normal"` (the default for a database in the origin private file system) a commit becomes durable only after `flush()`, a checkpoint or `close()`.
+
+#### `close()`
+
+Closes the database. An open transaction is rolled back. A database in the origin private file system is checkpointed first (unless opened with `checkpointOnClose: false`) and its directory is released, so another tab or worker can open it. Calling `close()` again does nothing; any other call on a closed database fails with code `closed`.
 
 ### Response Format
 
@@ -181,6 +212,87 @@ db.execute("ROLLBACK");
 
 Reads within a transaction see uncommitted changes. Writes are atomic on `COMMIT`.
 
+## Persistent Databases (OPFS)
+
+`new StoolapDB()` is in memory. To keep a database across page reloads, open it in the browser's origin private file system (OPFS) with `StoolapDB.openOpfs`. The same SQL engine runs on files in OPFS: a write-ahead log and immutable columnar volumes, as on a native build.
+
+```javascript
+// worker.js: a dedicated worker
+const wasm = await import('./stoolap.js');
+await wasm.default();
+
+await wasm.StoolapDB.persist();   // ask the browser not to evict the origin's storage
+const db = await wasm.StoolapDB.openOpfs('mydb', { codec: 'zstd' });
+
+db.execute("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT)");
+db.execute("INSERT INTO notes VALUES (1, 'kept across reloads')");
+db.flush();      // the commit is durable
+db.close();      // checkpoints and releases the directory
+```
+
+Requirements and limits:
+
+- **Dedicated worker only.** A database holds a synchronous access handle (`FileSystemSyncAccessHandle`) on each of its files, which the browser grants to a dedicated worker alone. Opening from a context that lacks `FileSystemSyncAccessHandle`, such as the main thread, fails with code `unsupported`, as does a context without `navigator.storage` (a page that is not a secure context).
+- **One tab at a time.** The access handles are exclusive. A second tab or worker that opens the same database fails with code `in_use` until the first calls `close()`.
+- **Browsers** that implement `FileSystemSyncAccessHandle`: Chrome 102, Firefox 111 and Safari 16.4 or later.
+- **Eviction.** Under storage pressure a browser may delete an origin's storage. Call `StoolapDB.persist()` (which wraps `navigator.storage.persist()`); it resolves to whether the browser granted persistent storage.
+- **No threads.** There are no background threads, so a commit that pushes a table's hot rows past `hot_max_rows` or `hot_max_bytes` seals them on the committing thread, and nothing else runs maintenance. Call `checkpoint()` to seal on demand.
+
+### Options
+
+All three static methods that take `options` accept the same object. A bad value fails with code `invalid_option`.
+
+| Option | Values | Default | Description |
+|--------|--------|---------|-------------|
+| `capacity` | integer, 1 to 65536 | 64 | Slots to start with. Each slot holds one file of the database |
+| `sync` | `"full"`, `"normal"`, `"none"` | `"normal"` | WAL sync mode, as the `sync_mode` DSN option. With `"normal"` the log is synced at schema changes, checkpoints, `close()` and `flush()` |
+| `codec` | `"lz4"`, `"zstd"` | `"lz4"` | Compression of new volumes. Volumes of either codec stay readable |
+| `checkpointOnClose` | boolean | `true` | Whether `close()` seals the hot rows into volumes first |
+
+A database name is 1 to 128 characters: letters, digits, `-`, `_` and `.`, not starting with `.`. Otherwise `openOpfs` fails with `invalid_name`.
+
+### Methods
+
+| Method | Description |
+|--------|-------------|
+| `StoolapDB.openOpfs(name, options?)` | Opens the database `name`, creating it when the name holds none |
+| `StoolapDB.importFiles(name, files, options?)` | Writes `files`, an array of `{ path, data }` with `data` a `Uint8Array`, as the new database `name`, then opens it to check every volume and decode every row before marking the import whole. Fails with `exists` if the name already holds a database; a failed import leaves the name empty |
+| `StoolapDB.remove(name)` | Removes the database and every file of it. Fails with `in_use` while the database is open |
+| `StoolapDB.persist()` | Asks the browser to keep the origin's storage under storage pressure; resolves to a boolean |
+| `db.exportFiles()` | Checkpoints, then returns the database's files as the array `importFiles` takes. Fails with `in_transaction` inside a transaction |
+| `db.freeSlots()` | Free slots in the pool, each one file the database can still create; `undefined` for an in-memory database |
+| `db.reserve(more)` | Adds `more` slots and resolves to the free slots after. Call it between statements when `freeSlots()` runs low |
+| `db.checkpoint()`, `db.flush()`, `db.close()` | See above |
+
+`openOpfs` keeps at least 32 slots free, adding slots when it opens a database that has fewer. A write that needs a file when no slot is free fails with `capacity_exhausted`; `reserve()` before that point.
+
+### Moving a Database In and Out
+
+`exportFiles()` and `importFiles()` use the file layout of a native database directory (`wal/`, `volumes/<table>/`), so a database built by the native CLI can be imported into the browser. A volume compressed with zstd needs a build with the `zstd` feature to be read; without it the import fails with `unsupported`.
+
+### Errors
+
+The functions in this section throw an `Error` with a `code` property:
+
+| Code | Meaning |
+|------|---------|
+| `in_use` | Another tab or worker holds the database, or the database is open and cannot be removed |
+| `capacity_exhausted` | The pool has no free slot; call `reserve()` |
+| `quota_exceeded` | The browser's storage quota for the origin is exhausted |
+| `incomplete_import` | The name holds an import that did not finish; call `remove()` |
+| `missing_files` | An imported volume file is missing or unreadable |
+| `invalid_import` | An import entry has a bad path or data, or a volume or row fails its check |
+| `unsupported` | Not a dedicated worker, no `navigator.storage`, or a zstd volume read by a build without the `zstd` feature |
+| `exists` | `importFiles` found a database under that name |
+| `invalid_name` | The name does not follow the rules above |
+| `invalid_option` | An option has a bad value |
+| `closed` | The database was closed |
+| `in_transaction` | `exportFiles` was called inside a transaction |
+
+Any other failure has the code `error`.
+
+See [`examples/opfs-demo/`](https://github.com/stoolap/stoolap/tree/main/examples/opfs-demo) for a complete page that imports a database prepared by the native CLI into OPFS and queries it from a worker.
+
 ## What Works in WASM
 
 The WASM build includes the full SQL engine:
@@ -198,10 +310,10 @@ The WASM build includes the full SQL engine:
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| File persistence | Not available | In-memory only; data is lost on page reload |
-| Background threads | Not available | No parallel query execution; no automatic checkpoint/cleanup |
+| File persistence | `openOpfs` only | `new StoolapDB()` is in memory and loses its data on page reload; a database opened with `openOpfs` persists in the origin private file system (see above) |
+| Background threads | Not available | No parallel query execution; no periodic checkpoint or cleanup. Hot rows past `hot_max_rows` or `hot_max_bytes` are sealed on the committing thread |
 | Cleanup | Manual only | Use `VACUUM` for maintenance |
-| Checkpoint / WAL | Not available | No persistence needed (in-memory) |
+| Checkpoint / WAL | `openOpfs` only | Call `checkpoint()` to seal on demand; not used by in-memory databases |
 
 Since the background cleanup thread is unavailable in WASM, run `VACUUM` periodically in long-running sessions to reclaim memory from deleted rows:
 
@@ -225,7 +337,7 @@ console.log(result.rows[0]); // [42, 15, 3]
 wasm-pack build --target web --out-dir pkg -- --no-default-features --features wasm
 ```
 
-The `--no-default-features --features wasm` flags disable native-only features (file I/O, parallel execution) and enable the WASM bindings.
+The `--no-default-features --features wasm` flags disable native-only features (the CLI, parallel execution) and enable the WASM bindings. Add `zstd` (`--features wasm,zstd`) to read and write zstd-compressed volumes. For a smaller module, build with the `wasm` cargo profile (`wasm-pack build --profile wasm ...`).
 
 This produces:
 

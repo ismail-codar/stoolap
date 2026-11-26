@@ -67,6 +67,10 @@ cargo nextest run --features test-failpoints --test persistence -E 'test(/^failp
 
 # C FFI layer tests
 cargo nextest run --features ffi --test ffi_test
+
+# Browser tests of the origin private file system (tests/wasm/opfs.rs),
+# run in a dedicated worker of headless Chrome
+wasm-pack test --headless --chrome . -- --test wasm --no-default-features --features wasm,zstd
 ```
 
 ### Benchmarks
@@ -200,6 +204,7 @@ SQLLogicTest files provide a database-agnostic specification format, making it p
 | **MSRV** | `cargo check` with every feature but `semantic` on Rust 1.88 |
 | **MSRV semantic** | `cargo check --features semantic` on Rust 1.94 |
 | **WASI build** | `cargo check` of the C API (`--features ffi`) for `wasm32-wasip1` |
+| **WASM browser** | Clippy for `wasm32-unknown-unknown`, a Node smoke test of the browser build, and the OPFS tests in headless Chrome |
 | **Test** | Full test suite on Linux, macOS, Windows |
 | **Feature-Gated** | Heap profile (heap-profile), failpoint I/O tests |
 | **Coverage** | `cargo llvm-cov` uploaded to Codecov |

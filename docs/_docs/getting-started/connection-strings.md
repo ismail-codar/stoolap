@@ -77,6 +77,8 @@ file:///path/to/data?sync_mode=normal&checkpoint_interval=60
 | `wal_max_size` | Integer (bytes) | 67108864 | Maximum WAL file size (64MB) |
 | `wal_compression` | on/off | on | Enable LZ4 compression for WAL entries |
 | `volume_compression` | on/off | on | Enable LZ4 compression for cold volume files |
+| `volume_codec` | lz4, zstd | lz4 | Codec of new cold volume files, where `volume_compression` is on. `zstd` writes a block or section with zstd where that comes out shorter than LZ4. Needs a build with the `zstd` feature, otherwise opening fails; a build without it cannot read a file that holds zstd data |
+| `volume_encoding` | packed, plain | packed | Block layout of new cold volume files. `packed` stores integer, timestamp and text id blocks in the bytes their values need; a build older than this layout cannot read such a file. Any other value is an error |
 | `compression` | on/off | on | Enable LZ4 compression for both WAL and volumes |
 | `compression_threshold` | Integer (bytes) | 64 | Minimum size for WAL compression |
 | `checkpoint_on_close` | on/off | on | Seal all hot rows to volumes on clean shutdown |

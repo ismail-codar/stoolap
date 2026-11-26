@@ -717,6 +717,7 @@ fn main() -> Result<()> {
 | `prepare(sql)` | `Result<Statement>` | Create a prepared statement |
 | `begin()` | `Result<Transaction>` | Begin transaction at this handle's isolation level |
 | `begin_with_isolation(level)` | `Result<Transaction>` | Begin with isolation level |
+| `flush()` | `Result<()>` | Make every commit that returned durable by syncing the WAL up to its end; no-op without persistence. With `sync_mode=normal` on a browser's storage, the log is otherwise synced only at schema changes, checkpoints and close |
 | `close()` | `Result<()>` | Close database, release file lock |
 | `table_exists(name)` | `Result<bool>` | Check if table exists |
 | `dsn()` | `&str` | Get the DSN |

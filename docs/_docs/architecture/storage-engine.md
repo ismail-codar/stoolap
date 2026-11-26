@@ -177,6 +177,12 @@ After a crash, recovery proceeds as follows:
 3. Index definitions are restored and indexes rebuilt
 4. Incomplete transactions are rolled back
 
+### File System Module
+
+Every storage module opens, reads, renames and removes files through `storage::fs`, never through `std::fs` directly. Its calls have the shape of `std::fs`. A path under a root where a `Backend` is mounted goes to that backend, and any other path goes to the operating system. A browser build mounts the database directory on its origin private file system (OPFS), so a mounted database lives entirely in its backend.
+
+The browser backend keeps files in a fixed pool of slots (`SlotFs`). Each slot holds one file: a header (magic, a generation number, the file's name and a CRC-32) followed by the file's bytes, and a slot whose header does not check is free. A rename writes the moved file's header again under the new name with a generation above every other and syncs it, and only then clears the header of the file it replaces. A crash in between leaves two slots naming the file and opening the pool keeps the one with the larger generation, so a rename is whole or not at all. Directories are not stored; one exists while a file is under it. See [WebAssembly]({{ '/docs/drivers/wasm/' | relative_url }}) for the browser API.
+
 ## Implementation Details
 
 Core storage engine components in the Rust codebase:
@@ -194,6 +200,11 @@ src/storage/
 │   ├── bitmap.rs       # Bitmap index
 │   ├── multi_column.rs # Multi-column index
 │   └── hnsw.rs         # HNSW vector index
+├── fs/                 # File system facade and mounted backends
+│   ├── mod.rs          # std::fs-shaped calls, Backend trait, mounts
+│   ├── native.rs       # Operating system files
+│   ├── slots.rs        # SlotFs: files in a fixed pool of slots
+│   └── opfs.rs         # Slots in a browser's origin private file system
 ├── volume/             # Immutable volume storage
 │   ├── manifest.rs     # Segment manager, tombstones, manifest I/O
 │   ├── table.rs        # Volume-backed table operations
