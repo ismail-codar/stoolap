@@ -57,6 +57,8 @@ use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+
+use crate::storage::fs::Present;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
@@ -132,7 +134,11 @@ impl SideFiles {
     pub fn in_dir(dir: &Path) -> Self {
         let mut by_volume: std::collections::HashMap<String, Vec<PathBuf>> =
             std::collections::HashMap::new();
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        for entry in crate::storage::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some(SIDE_EXT) {
                 continue;
@@ -1679,7 +1685,7 @@ impl IndexFile {
     /// The file through its kept descriptor, checked to still be the
     /// generation the directory was read from. A descriptor kept from a
     /// file since written over at the path goes, and the path is opened again
-    fn open_checked(&self) -> std::io::Result<Arc<std::fs::File>> {
+    fn open_checked(&self) -> std::io::Result<Arc<crate::storage::fs::File>> {
         for reopened in [false, true] {
             let file = self.file.block_reader()?;
             let mut header = [0u8; HEADER_LEN as usize];
@@ -2813,39 +2819,14 @@ fn next_window_with(
     Ok(Some(cursor))
 }
 
-fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+fn read_exact_at(
+    file: &crate::storage::fs::File,
+    buf: &mut [u8],
+    offset: u64,
+) -> std::io::Result<()> {
     #[cfg(any(test, feature = "test-failpoints"))]
     crate::test_failpoints::side_file_read();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        file.read_exact_at(buf, offset)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileExt;
-        let mut done = 0;
-        while done < buf.len() {
-            let n = file.seek_read(&mut buf[done..], offset + done as u64)?;
-            if n == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "side index file ends inside a page",
-                ));
-            }
-            done += n;
-        }
-        Ok(())
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        // WASI has no stable positional read; every caller reads through a
-        // handle it opened itself, so moving its cursor moves no one else's
-        use std::io::{Read, Seek, SeekFrom};
-        let mut file = file;
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(buf)
-    }
+    file.read_exact_at(buf, offset)
 }
 
 /// Positions of one key or one range, a bounded window at a time, the
@@ -3086,7 +3067,7 @@ impl TempFiles {
             "{name}.build-{}-{generation:x}",
             std::process::id()
         ));
-        std::fs::create_dir(&build_dir)?;
+        crate::storage::fs::create_dir(&build_dir)?;
         Ok(Self {
             build_dir,
             keep: false,
@@ -3105,14 +3086,14 @@ impl TempFiles {
     /// Removes the runs left of column `column`'s build
     fn remove_runs(&self, column: usize) -> std::io::Result<()> {
         let prefix = format!("run{column}-");
-        for entry in std::fs::read_dir(&self.build_dir)? {
+        for entry in crate::storage::fs::read_dir(&self.build_dir)? {
             let entry = entry?;
             if entry
                 .file_name()
                 .to_str()
                 .is_some_and(|n| n.starts_with(&prefix))
             {
-                std::fs::remove_file(entry.path())?;
+                crate::storage::fs::remove_file(entry.path())?;
             }
         }
         Ok(())
@@ -3121,20 +3102,20 @@ impl TempFiles {
     /// The output was renamed out; the directory is empty and goes
     fn finished(mut self) {
         self.keep = true;
-        let _ = std::fs::remove_dir(&self.build_dir);
+        let _ = crate::storage::fs::remove_dir(&self.build_dir);
     }
 
     /// The same, for a directory a holder keeps
     fn finished_at(&mut self) {
         self.keep = true;
-        let _ = std::fs::remove_dir(&self.build_dir);
+        let _ = crate::storage::fs::remove_dir(&self.build_dir);
     }
 }
 
 impl Drop for TempFiles {
     fn drop(&mut self) {
         if !self.keep {
-            let _ = std::fs::remove_dir_all(&self.build_dir);
+            let _ = crate::storage::fs::remove_dir_all(&self.build_dir);
         }
     }
 }
@@ -3237,8 +3218,10 @@ impl<'t> Runs<'t> {
                 sink.finish()?;
             }
             KeyKind::OrderedBytes => {
-                let mut sink =
-                    BufWriter::with_capacity(OUT_BUFFER_BYTES, std::fs::File::create(target)?);
+                let mut sink = BufWriter::with_capacity(
+                    OUT_BUFFER_BYTES,
+                    crate::storage::fs::File::create(target)?,
+                );
                 merge_byte_runs(inputs, budget, report, |key, pos| {
                     sink.write_all(&(key.len() as u16).to_le_bytes())?;
                     sink.write_all(key)?;
@@ -3250,7 +3233,7 @@ impl<'t> Runs<'t> {
         drop(sink_buffer);
         drop(names);
         for input in inputs {
-            std::fs::remove_file(input)?;
+            crate::storage::fs::remove_file(input)?;
         }
         report.merge_passes += 1;
         Ok(())
@@ -3324,7 +3307,7 @@ pub fn build_side_file_with(
 ) -> std::io::Result<BuildReport> {
     let (report, temps) =
         build_side_file_staged(path, generation, &[], columns, bytes, workspace_bytes)?;
-    std::fs::rename(temps.tmp_path(), path)?;
+    crate::storage::fs::rename(temps.tmp_path(), path)?;
     temps.finished();
     Ok(report)
 }
@@ -3363,7 +3346,8 @@ fn build_side_file_staged(
     let temps = TempFiles::new(path, generation)?;
     let tmp = temps.tmp_path();
     let temps = temps;
-    let mut out = BufWriter::with_capacity(OUT_BUFFER_BYTES, std::fs::File::create(&tmp)?);
+    let mut out =
+        BufWriter::with_capacity(OUT_BUFFER_BYTES, crate::storage::fs::File::create(&tmp)?);
     out.write_all(&MAGIC)?;
     out.write_all(&VERSION.to_le_bytes())?;
     out.write_all(&generation.to_le_bytes())?;
@@ -3496,7 +3480,7 @@ fn entry_refused(error: &std::io::Error) -> bool {
 /// Leaves a refused entry out: the output goes back to where it began, so
 /// the next entry writes over its bytes, and its runs go
 fn leave_out(
-    out: &mut BufWriter<std::fs::File>,
+    out: &mut BufWriter<crate::storage::fs::File>,
     offset: u64,
     temps: &TempFiles,
     slot: usize,
@@ -3510,7 +3494,7 @@ fn leave_out(
 /// budget has left: pairs sorted in runs that fit, spilled and merged in a
 /// fan-in the budget bounds
 fn build_i64_entry<'b>(
-    out: &mut BufWriter<std::fs::File>,
+    out: &mut BufWriter<crate::storage::fs::File>,
     offset: u64,
     input: ColumnInput<'_>,
     temps: &TempFiles,
@@ -3602,7 +3586,7 @@ fn build_i64_entry<'b>(
         merge_runs(&inputs, budget, report, |key, pos| writer.push(key, pos))?;
         drop(names);
         for input in &inputs {
-            std::fs::remove_file(input)?;
+            crate::storage::fs::remove_file(input)?;
         }
     }
     let (mut column_dir, next_offset, metas) = writer.finish()?;
@@ -3736,7 +3720,8 @@ impl ByteRun {
 
     fn spill(&self, run: &Path, budget: &Budget) -> std::io::Result<()> {
         let _buffer = budget.take(OUT_BUFFER_BYTES, "a spill buffer")?;
-        let mut out = BufWriter::with_capacity(OUT_BUFFER_BYTES, std::fs::File::create(run)?);
+        let mut out =
+            BufWriter::with_capacity(OUT_BUFFER_BYTES, crate::storage::fs::File::create(run)?);
         for &(_, start) in &self.starts {
             let at = start as usize;
             let len = u16::from_le_bytes([self.records[at], self.records[at + 1]]) as usize;
@@ -3753,7 +3738,7 @@ impl ByteRun {
 
 /// Reads one spilled ordered-bytes record into `key`, giving its position
 fn next_byte_record(
-    reader: &mut std::io::BufReader<std::fs::File>,
+    reader: &mut std::io::BufReader<crate::storage::fs::File>,
     key: &mut Vec<u8>,
 ) -> std::io::Result<Option<u32>> {
     if reader.fill_buf()?.is_empty() {
@@ -3786,7 +3771,7 @@ fn merge_byte_runs(
     for run in runs {
         readers.push(std::io::BufReader::with_capacity(
             MERGE_READ_BYTES,
-            std::fs::File::open(run)?,
+            crate::storage::fs::File::open(run)?,
         ));
     }
     let mut heap = std::collections::BinaryHeap::with_capacity(runs.len());
@@ -3874,7 +3859,7 @@ fn build_byte_entry<'b, W: Write>(
         drop(run);
         drop(run_charge);
         for (level, number) in runs.all() {
-            std::fs::remove_file(runs.path(level, number))?;
+            crate::storage::fs::remove_file(runs.path(level, number))?;
         }
         let (column, domain) = input.components[0];
         let entry = ColumnDirectory {
@@ -3920,20 +3905,23 @@ fn build_byte_entry<'b, W: Write>(
         })?;
         drop(names);
         for input in &inputs {
-            std::fs::remove_file(input)?;
+            crate::storage::fs::remove_file(input)?;
         }
     }
     writer.finish()
 }
 
 struct RunSink {
-    out: BufWriter<std::fs::File>,
+    out: BufWriter<crate::storage::fs::File>,
 }
 
 impl RunSink {
     fn create(path: &Path) -> std::io::Result<Self> {
         Ok(Self {
-            out: BufWriter::with_capacity(OUT_BUFFER_BYTES, std::fs::File::create(path)?),
+            out: BufWriter::with_capacity(
+                OUT_BUFFER_BYTES,
+                crate::storage::fs::File::create(path)?,
+            ),
         })
     }
 
@@ -3948,13 +3936,16 @@ impl RunSink {
 }
 
 struct RunReader {
-    reader: std::io::BufReader<std::fs::File>,
+    reader: std::io::BufReader<crate::storage::fs::File>,
 }
 
 impl RunReader {
     fn open(path: &Path) -> std::io::Result<Self> {
         Ok(Self {
-            reader: std::io::BufReader::with_capacity(MERGE_READ_BYTES, std::fs::File::open(path)?),
+            reader: std::io::BufReader::with_capacity(
+                MERGE_READ_BYTES,
+                crate::storage::fs::File::open(path)?,
+            ),
         })
     }
 
@@ -4892,12 +4883,12 @@ impl StagedSide {
     /// moved the build directory along, and every later step, a discard
     /// included, must find it there
     pub fn relocate(&mut self, volume_path: &Path) {
-        if self.temps.build_dir.exists() {
+        if self.temps.build_dir.present() {
             return;
         }
         if let (Some(dir), Some(name)) = (volume_path.parent(), self.temps.build_dir.file_name()) {
             let moved = dir.join(name);
-            if moved.exists() {
+            if moved.present() {
                 self.temps.build_dir = moved;
             }
         }
@@ -4912,7 +4903,7 @@ impl StagedSide {
     /// and opens it through that path's shared handle
     pub fn publish(self, side: &Path, file_id: u64) -> std::io::Result<Arc<IndexFile>> {
         let built = self.temps.tmp_path();
-        std::fs::rename(&built, side)?;
+        crate::storage::fs::rename(&built, side)?;
         let mut temps = self.temps;
         temps.finished_at();
         drop(temps);
@@ -5085,7 +5076,7 @@ pub fn rewrite_as_legacy(path: &Path) {
 /// before the current version wrote them
 #[cfg(any(test, feature = "test-failpoints"))]
 fn rewrite_in_legacy_layout(path: &Path, version: u32) {
-    let mut bytes = std::fs::read(path).unwrap();
+    let mut bytes = crate::storage::fs::read(path).unwrap();
     let footer = bytes.len() - FOOTER_LEN as usize;
     let dir_offset = u64::from_le_bytes(bytes[footer..footer + 8].try_into().unwrap());
     let dir_len = u32::from_le_bytes(bytes[footer + 8..footer + 12].try_into().unwrap());
@@ -5137,7 +5128,7 @@ fn rewrite_in_legacy_layout(path: &Path, version: u32) {
     bytes.extend_from_slice(&len.to_le_bytes());
     bytes.extend_from_slice(&crc.to_le_bytes());
     bytes.extend_from_slice(&MAGIC);
-    std::fs::write(path, bytes).unwrap();
+    crate::storage::fs::write(path, bytes).unwrap();
 }
 
 /// Whether `built` may take the place of `before`: it records every entry
@@ -5622,7 +5613,7 @@ mod tests {
     }
 
     fn leftovers(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(dir)
+        let mut names: Vec<String> = crate::storage::fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
             .filter(|n| n.contains(".build-") || n.ends_with(".tmp"))
@@ -5675,7 +5666,7 @@ mod tests {
         REFUSE_PAGE.with(|r| r.set(None));
         let report = report.unwrap();
         assert_eq!(
-            std::fs::metadata(&path).unwrap().len(),
+            crate::storage::fs::metadata(&path).unwrap().len(),
             report.file_bytes,
             "the refused entry's bytes are written over or cut off"
         );
@@ -5687,7 +5678,7 @@ mod tests {
         let (start, end) = file.equal(22, key).unwrap().unwrap();
         assert!(end > start);
         assert!(
-            std::fs::read_dir(dir.path()).unwrap().all(|e| !e
+            crate::storage::fs::read_dir(dir.path()).unwrap().all(|e| !e
                 .unwrap()
                 .file_name()
                 .to_string_lossy()
@@ -5704,7 +5695,10 @@ mod tests {
         REFUSE_PAGE.with(|r| r.set(None));
         let report = report.unwrap();
         assert_eq!(report.file_bytes, alone.file_bytes);
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), report.file_bytes);
+        assert_eq!(
+            crate::storage::fs::metadata(&path).unwrap().len(),
+            report.file_bytes
+        );
         let file = IndexFile::open(&path, 1).unwrap();
         assert!(file.directory().entry(22).is_none());
         assert_eq!(file.directory().entry(11).unwrap().n_positions, 100_000);
@@ -5727,7 +5721,7 @@ mod tests {
             Vec::new(),
             WORKSPACE,
         )?;
-        std::fs::rename(temps.tmp_path(), path)?;
+        crate::storage::fs::rename(temps.tmp_path(), path)?;
         temps.finished();
         Ok(())
     }
@@ -5774,14 +5768,14 @@ mod tests {
             .unwrap()
             .pos_pages[1]
             .offset;
-        let mut bytes = std::fs::read(&first).unwrap();
+        let mut bytes = crate::storage::fs::read(&first).unwrap();
         bytes[at as usize + 9] ^= 0x40;
-        std::fs::write(&first, &bytes).unwrap();
+        crate::storage::fs::write(&first, &bytes).unwrap();
         let earlier = IndexFile::open(&first, 1).unwrap();
         let [b] = integer_target(2, 22);
         let error = build_with_copies(&second, &[(&earlier, &b)], Vec::new()).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
-        assert!(!second.exists());
+        assert!(!second.present());
     }
 
     #[test]
@@ -5853,7 +5847,7 @@ mod tests {
         let result = build_side_file(&path, next_generation(), columns, WORKSPACE);
         REFUSE_PAGE.with(|r| r.set(None));
         assert!(result.is_err_and(|e| is_refused(&e)));
-        assert!(!path.exists());
+        assert!(!path.present());
     }
 
     #[test]
@@ -6222,8 +6216,8 @@ mod tests {
         assert_eq!(b.runs_spilled, 0);
         assert_eq!(b.merge_passes, 0);
         assert_eq!(
-            std::fs::read(&small).unwrap()[HEADER_LEN as usize..],
-            std::fs::read(&large).unwrap()[HEADER_LEN as usize..]
+            crate::storage::fs::read(&small).unwrap()[HEADER_LEN as usize..],
+            crate::storage::fs::read(&large).unwrap()[HEADER_LEN as usize..]
         );
         assert!(leftovers(dir.path()).is_empty());
         let err = build_side_file(
@@ -6360,7 +6354,7 @@ mod tests {
             Ok(report) => assert!(report.workspace_peak <= MIN_WORKSPACE_BYTES),
             Err(err) => {
                 assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
-                assert!(!path.exists(), "nothing was published");
+                assert!(!path.present(), "nothing was published");
             }
         }
         assert!(
@@ -6399,7 +6393,7 @@ mod tests {
             WORKSPACE,
         );
         let stray = dir.path().join("alpha.sidx.tmp");
-        std::fs::write(&stray, b"not ours").unwrap();
+        crate::storage::fs::write(&stray, b"not ours").unwrap();
         SPILLS.with(|c| c.set(0));
         FAIL_SPILL.with(|f| f.set(Some(1)));
         let result = build_side_file(
@@ -6415,7 +6409,7 @@ mod tests {
         );
         FAIL_SPILL.with(|f| f.set(None));
         assert!(result.is_err());
-        assert!(!path.exists());
+        assert!(!path.present());
         assert!(
             IndexFile::open(&lookalike, 12)
                 .unwrap()
@@ -6424,9 +6418,9 @@ mod tests {
                 .is_some(),
             "the published lookalike still answers"
         );
-        assert_eq!(std::fs::read(&stray).unwrap(), b"not ours");
+        assert_eq!(crate::storage::fs::read(&stray).unwrap(), b"not ours");
         assert!(
-            std::fs::read_dir(dir.path()).unwrap().all(|e| !e
+            crate::storage::fs::read_dir(dir.path()).unwrap().all(|e| !e
                 .unwrap()
                 .file_name()
                 .to_string_lossy()
@@ -6440,8 +6434,8 @@ mod tests {
             "alpha.sidx.build-{}-{generation:x}",
             std::process::id()
         ));
-        std::fs::create_dir(&taken).unwrap();
-        std::fs::write(taken.join("out"), b"someone else's").unwrap();
+        crate::storage::fs::create_dir(&taken).unwrap();
+        crate::storage::fs::write(taken.join("out"), b"someone else's").unwrap();
         let err = build_side_file(
             &path,
             generation,
@@ -6455,7 +6449,10 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(std::fs::read(taken.join("out")).unwrap(), b"someone else's");
+        assert_eq!(
+            crate::storage::fs::read(taken.join("out")).unwrap(),
+            b"someone else's"
+        );
     }
 
     #[test]
@@ -6477,7 +6474,7 @@ mod tests {
             MIN_WORKSPACE_BYTES,
         );
         assert!(result.is_err(), "refused for its metadata");
-        let stale: Vec<String> = std::fs::read_dir(".")
+        let stale: Vec<String> = crate::storage::fs::read_dir(".")
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
             .filter(|n| n.starts_with(&name))
@@ -6494,7 +6491,7 @@ mod tests {
             .equal(1, 7)
             .unwrap()
             .is_some());
-        std::fs::remove_file(path).unwrap();
+        crate::storage::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -6582,7 +6579,7 @@ mod tests {
             (0..1000u32).map(|p| (p, p as i64)).collect(),
             WORKSPACE,
         );
-        let published = std::fs::read(&path).unwrap();
+        let published = crate::storage::fs::read(&path).unwrap();
         // The second spill fails after the first succeeded
         SPILLS.with(|c| c.set(0));
         FAIL_SPILL.with(|f| f.set(Some(2)));
@@ -6606,14 +6603,14 @@ mod tests {
             leftovers(dir.path())
         );
         assert_eq!(
-            std::fs::read(&path).unwrap(),
+            crate::storage::fs::read(&path).unwrap(),
             published,
             "the published file is untouched"
         );
 
         // The final rename fails: the destination is a directory
         let blocked = dir.path().join("blocked.sidx");
-        std::fs::create_dir(&blocked).unwrap();
+        crate::storage::fs::create_dir(&blocked).unwrap();
         let result = build_side_file(
             &blocked,
             next_generation(),
@@ -6641,12 +6638,12 @@ mod tests {
         let path = dir.path().join("v.sidx");
         let pairs: Vec<(u32, i64)> = (0..30_000u32).map(|p| (p, (p % 5000) as i64)).collect();
         build(&path, pairs, WORKSPACE);
-        let good = std::fs::read(&path).unwrap();
+        let good = crate::storage::fs::read(&path).unwrap();
         let file = IndexFile::open(&path, 3).unwrap();
         let second_pos_page = file.directory().entry(1).unwrap().pos_pages[1].offset as usize + 10;
         let mut bad = good.clone();
         bad[second_pos_page] ^= 0xff;
-        std::fs::write(&path, &bad).unwrap();
+        crate::storage::fs::write(&path, &bad).unwrap();
         INDEX_PAGES.clear();
         // Key 1 lives in the first position page, key 1366 in the second
         let range = file.equal(1, 1).unwrap().unwrap();
@@ -6663,13 +6660,13 @@ mod tests {
         let mut bad_dir = good.clone();
         let len = bad_dir.len();
         bad_dir[len - FOOTER_LEN as usize - 3] ^= 0x01;
-        std::fs::write(&path, &bad_dir).unwrap();
+        crate::storage::fs::write(&path, &bad_dir).unwrap();
         let err = match IndexFile::open(&path, 3) {
             Err(err) => err,
             Ok(_) => panic!("a corrupt directory opened"),
         };
         assert!(err.to_string().contains("directory checksum"), "{err}");
-        std::fs::write(&path, &good[..good.len() - 5]).unwrap();
+        crate::storage::fs::write(&path, &good[..good.len() - 5]).unwrap();
         assert!(IndexFile::open(&path, 3).is_err());
     }
 
@@ -6687,11 +6684,11 @@ mod tests {
             WORKSPACE,
         );
         let file = Arc::new(IndexFile::open(&path, 3).unwrap());
-        let good = std::fs::read(&path).unwrap();
+        let good = crate::storage::fs::read(&path).unwrap();
         let mut bad = good.clone();
         let second_page = file.directory().entry(1).unwrap().pos_pages[1].offset as usize + 10;
         bad[second_page] ^= 0xff;
-        std::fs::write(&path, &bad).unwrap();
+        crate::storage::fs::write(&path, &bad).unwrap();
         INDEX_PAGES.clear();
         let mut walk = SidePlan::new(Arc::clone(&file), 1, (4096, 10_000))
             .walk(4096)
@@ -6702,7 +6699,7 @@ mod tests {
         let err = walk.next_position().unwrap_err();
         assert!(err.to_string().contains("checksum"), "{err}");
         assert_eq!(walk.remaining(), 5904, "the walk stayed where it began");
-        std::fs::write(&path, &good).unwrap();
+        crate::storage::fs::write(&path, &good).unwrap();
         let mut got = Vec::new();
         while let Some(position) = walk.next_position().unwrap() {
             got.push(position);
@@ -6729,7 +6726,7 @@ mod tests {
             WORKSPACE,
         );
         let file = Arc::new(IndexFile::open(&path, 3).unwrap());
-        let good = std::fs::read(&path).unwrap();
+        let good = crate::storage::fs::read(&path).unwrap();
         let mut bad = good.clone();
         let second_page = file.directory().entry(1).unwrap().pos_pages[1].offset as usize + 10;
         bad[second_page] ^= 0xff;
@@ -6744,7 +6741,7 @@ mod tests {
             got.push(walk.next_position().unwrap().unwrap());
         }
         assert_eq!(walk.remaining(), 15_904);
-        std::fs::write(&path, &bad).unwrap();
+        crate::storage::fs::write(&path, &bad).unwrap();
         let err = walk.next_position().unwrap_err();
         assert!(err.to_string().contains("checksum"), "{err}");
         assert_eq!(
@@ -6752,7 +6749,7 @@ mod tests {
             15_904,
             "the failed refill changed nothing"
         );
-        std::fs::write(&path, &good).unwrap();
+        crate::storage::fs::write(&path, &good).unwrap();
         while let Some(position) = walk.next_position().unwrap() {
             got.push(position);
         }
@@ -6804,7 +6801,7 @@ mod tests {
             );
             drop(attached);
             assert!(
-                newer.exists(),
+                newer.present(),
                 "the newer generation stays for a later open"
             );
             std::fs::set_permissions(&newer, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -6815,8 +6812,8 @@ mod tests {
             "the newest generation"
         );
         drop(attached);
-        assert!(!side_path(&volume).exists(), "the older generation went");
-        assert!(side_path(&other).exists(), "the other volume's file stays");
+        assert!(!side_path(&volume).present(), "the older generation went");
+        assert!(side_path(&other).present(), "the other volume's file stays");
     }
 
     #[test]
@@ -7054,7 +7051,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(is_refused(&err), "{err}");
-        assert!(!path.exists());
+        assert!(!path.present());
         assert!(leftovers(dir.path()).is_empty());
         assert_eq!(INDEX_BUILDS.stats().refused, baseline.refused + 1);
         drop(other);
@@ -7115,9 +7112,9 @@ mod tests {
         assert!(Arc::ptr_eq(file.handle(), again.handle()));
         // A file of the previous format is not opened: its columns carry
         // no identity, and the volume is uncovered until rewritten
-        let mut bytes = std::fs::read(&path).unwrap();
+        let mut bytes = crate::storage::fs::read(&path).unwrap();
         bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
-        std::fs::write(&path, &bytes).unwrap();
+        crate::storage::fs::write(&path, &bytes).unwrap();
         let err = match IndexFile::open(&path, 15) {
             Err(err) => err,
             Ok(_) => panic!("a VERSION 3 side file opened"),
@@ -7403,7 +7400,7 @@ mod tests {
         let refused = build_side_for(&volume, &path, 1, &integer_target(1, identity)).unwrap();
         assert!(refused.is_none());
         assert_eq!(INDEX_BUILDS.stats().refused, baseline.refused + 1);
-        assert!(!side_path(&path).exists());
+        assert!(!side_path(&path).present());
         // A budget of exactly the input's decode and the least workspace:
         // admitted whole, and the build's allocation stays within it
         let share = input + MIN_WORKSPACE_BYTES + metadata_allowance(131_072) + COLUMN_SLOT_BYTES;
@@ -7448,7 +7445,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (volume, path) = file_backed(dir.path(), 1_000);
         let identity = 41u64;
-        std::fs::OpenOptions::new()
+        crate::storage::fs::OpenOptions::new()
             .write(true)
             .open(&path)
             .unwrap()
@@ -7460,7 +7457,7 @@ mod tests {
             Ok(_) => panic!("a volume that cannot be read built a side file"),
         };
         assert!(!is_refused(&err), "{err}");
-        assert!(!side_path(&path).exists(), "no short side file is left");
+        assert!(!side_path(&path).present(), "no short side file is left");
         assert_eq!(
             BUILDS_FAILED.load(Ordering::Relaxed),
             failed_before,
@@ -7480,12 +7477,12 @@ mod tests {
             (0..100u32).map(|p| (p, p as i64)).collect(),
             WORKSPACE,
         );
-        let bytes = std::fs::read(&side).unwrap();
-        std::fs::write(&side, &bytes[..bytes.len() - 3]).unwrap();
+        let bytes = crate::storage::fs::read(&side).unwrap();
+        crate::storage::fs::write(&side, &bytes[..bytes.len() - 3]).unwrap();
         let open = || SideFiles::in_dir(volume_path.parent().unwrap()).open_for(&volume_path, 1);
         assert!(open().is_none());
-        assert!(side.exists(), "the file stays for whoever can read it");
-        std::fs::write(&side, &bytes).unwrap();
+        assert!(side.present(), "the file stays for whoever can read it");
+        crate::storage::fs::write(&side, &bytes).unwrap();
         assert!(open().is_some());
     }
 
@@ -7562,12 +7559,12 @@ mod tests {
         let path = dir.path().join("v.sidx");
         let pairs: Vec<(u32, i64)> = (0..30_000u32).map(|p| (p, (p % 5000) as i64)).collect();
         build(&path, pairs, WORKSPACE);
-        let good = std::fs::read(&path).unwrap();
+        let good = crate::storage::fs::read(&path).unwrap();
         let file = Arc::new(IndexFile::open(&path, 18).unwrap());
         let second = file.directory().entry(1).unwrap().pos_pages[1].offset as usize + 10;
         let mut bad = good.clone();
         bad[second] ^= 0xff;
-        std::fs::write(&path, &bad).unwrap();
+        crate::storage::fs::write(&path, &bad).unwrap();
         INDEX_PAGES.clear();
         // Key 1366 lives in the second position page; a small window puts
         // the failing page at the head of the walk
@@ -7582,7 +7579,7 @@ mod tests {
         assert!(err.to_string().contains("checksum"), "{err}");
         assert!(!is_refused(&err));
         assert_eq!(reader.remaining(), remaining, "not advanced past the page");
-        std::fs::write(&path, &good).unwrap();
+        crate::storage::fs::write(&path, &good).unwrap();
         INDEX_PAGES.clear();
         assert_eq!(reader.next_window().unwrap().map(|w| w.len()), Some(4));
     }
@@ -7594,12 +7591,12 @@ mod tests {
         let path = dir.path().join("v.sidx");
         // One key over three position pages
         build(&path, (0..20_000u32).map(|p| (p, 42)).collect(), WORKSPACE);
-        let good = std::fs::read(&path).unwrap();
+        let good = crate::storage::fs::read(&path).unwrap();
         let file = Arc::new(IndexFile::open(&path, 19).unwrap());
         let second = file.directory().entry(1).unwrap().pos_pages[1].offset as usize + 10;
         let mut bad = good.clone();
         bad[second] ^= 0xff;
-        std::fs::write(&path, &bad).unwrap();
+        crate::storage::fs::write(&path, &bad).unwrap();
         INDEX_PAGES.clear();
         // A window wider than a page: its first page reads, its second
         // fails, and the walk reports nothing and stays where it began
@@ -7614,14 +7611,14 @@ mod tests {
             "no progress for a window not returned"
         );
         // Repaired, the same window comes whole from the start
-        std::fs::write(&path, &good).unwrap();
+        crate::storage::fs::write(&path, &good).unwrap();
         INDEX_PAGES.clear();
         let window = reader.next_window().unwrap().unwrap();
         assert_eq!(window.len(), 8_192);
         assert_eq!(window[0], 0);
         assert_eq!(reader.remaining(), 20_000 - 8_192);
         // The cache-only cursor keeps its place the same way
-        std::fs::write(&path, &bad).unwrap();
+        crate::storage::fs::write(&path, &bad).unwrap();
         INDEX_PAGES.clear();
         let mut cursor = file.cursor(1, range, 8_192).unwrap();
         assert!(cursor.next_window().is_err());

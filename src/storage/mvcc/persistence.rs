@@ -20,7 +20,7 @@
 //! - Recovery from disk
 //!
 
-use std::fs;
+use crate::storage::fs;
 use std::path::{Path, PathBuf};
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};

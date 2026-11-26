@@ -406,7 +406,7 @@ impl ColdCast {
     fn discard(self) {
         for rewrite in self.rewrites {
             drop(rewrite.side);
-            let _ = std::fs::remove_file(&rewrite.path);
+            let _ = crate::storage::fs::remove_file(&rewrite.path);
             crate::storage::volume::secondary::retire_side_of(&rewrite.path);
         }
     }
@@ -635,7 +635,7 @@ fn rewrite_volume(
         match crate::storage::volume::secondary::build_side_for(&volume, &path, id, identities) {
             Ok(side) => side,
             Err(error) => {
-                let _ = std::fs::remove_file(&path);
+                let _ = crate::storage::fs::remove_file(&path);
                 return Err(error.into());
             }
         };

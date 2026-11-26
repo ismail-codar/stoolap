@@ -717,7 +717,7 @@ impl TableManifest {
         })?;
 
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
+            crate::storage::fs::create_dir_all(parent).map_err(|e| {
                 crate::core::Error::internal(format!("failed to create manifest dir: {}", e))
             })?;
         }
@@ -726,7 +726,7 @@ impl TableManifest {
         let tmp_path = path.with_extension("manifest.tmp");
         {
             use std::io::Write;
-            let mut f = std::fs::File::create(&tmp_path).map_err(|e| {
+            let mut f = crate::storage::fs::File::create(&tmp_path).map_err(|e| {
                 crate::core::Error::internal(format!("failed to create manifest tmp file: {}", e))
             })?;
             f.write_all(&data).map_err(|e| {
@@ -736,7 +736,7 @@ impl TableManifest {
                 crate::core::Error::internal(format!("failed to fsync manifest: {}", e))
             })?;
         }
-        std::fs::rename(&tmp_path, path).map_err(|e| {
+        crate::storage::fs::rename(&tmp_path, path).map_err(|e| {
             crate::core::Error::internal(format!("failed to rename manifest: {}", e))
         })?;
         // The full sync of the directory makes the rename durable, and
@@ -745,7 +745,7 @@ impl TableManifest {
         // NTFS metadata is flushed with the file's sync_all().
         #[cfg(not(windows))]
         if let Some(parent) = path.parent() {
-            let d = std::fs::File::open(parent).map_err(|e| {
+            let d = crate::storage::fs::File::open(parent).map_err(|e| {
                 crate::core::Error::internal(format!("failed to open dir for fsync: {}", e))
             })?;
             d.sync_all().map_err(|e| {
@@ -757,7 +757,7 @@ impl TableManifest {
 
     /// Read a manifest and its tombstones from disk.
     pub fn read_from_disk(path: &Path) -> Result<StoredManifest> {
-        let data = std::fs::read(path)
+        let data = crate::storage::fs::read(path)
             .map_err(|e| crate::core::Error::internal(format!("failed to read manifest: {}", e)))?;
         Self::deserialize(&data).map_err(|e| {
             crate::core::Error::internal(format!("failed to deserialize manifest: {}", e))
@@ -4381,7 +4381,7 @@ impl SegmentManager {
             ));
         }
         let table_dir = vol_dir.join(manifest.table_name.as_str());
-        std::fs::create_dir_all(&table_dir).map_err(|e| {
+        crate::storage::fs::create_dir_all(&table_dir).map_err(|e| {
             crate::core::Error::internal(format!("failed to create table dir: {}", e))
         })?;
 
@@ -4403,7 +4403,7 @@ impl SegmentManager {
         let path = vol_dir
             .join(self.table_name().as_str())
             .join("manifest.bin");
-        match std::fs::remove_file(&path) {
+        match crate::storage::fs::remove_file(&path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(
                 crate::core::Error::internal(format!("failed to remove {:?}: {}", path, e)),
             ),
@@ -4471,7 +4471,7 @@ impl SegmentManager {
         let table_dir = volume_dir.join(table_name);
         let manifest_path = table_dir.join("manifest.bin");
 
-        if !manifest_path.try_exists()? {
+        if !crate::storage::fs::try_exists(&manifest_path)? {
             return Ok(None);
         }
 
@@ -6738,7 +6738,7 @@ mod tests {
             super::super::writer::VolumeFile::relocate(
                 &dir.path().join("before"),
                 &dir.path().join("after"),
-                || std::fs::rename(dir.path().join("before"), dir.path().join("after")),
+                || crate::storage::fs::rename(dir.path().join("before"), dir.path().join("after")),
             )
         })
         .unwrap();
@@ -6780,7 +6780,9 @@ mod tests {
             let after = dir.path().join("after");
             move || {
                 mgr.rename_with("after", || {
-                    VolumeFile::relocate(&before, &after, || std::fs::rename(&before, &after))
+                    VolumeFile::relocate(&before, &after, || {
+                        crate::storage::fs::rename(&before, &after)
+                    })
                 })
                 .unwrap();
                 moved.store(true, Ordering::Relaxed);

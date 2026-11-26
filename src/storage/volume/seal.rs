@@ -152,7 +152,7 @@ pub fn seal_and_persist_multi(
             Err(e) => {
                 // Clean up already-written files before propagating the error.
                 for (_, path, _) in &results {
-                    let _ = std::fs::remove_file(path);
+                    let _ = crate::storage::fs::remove_file(path);
                 }
                 return Err(e);
             }

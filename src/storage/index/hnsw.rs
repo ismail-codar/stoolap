@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 use crate::common::{I64Map, I64Set};
 use crate::core::{DataType, IndexEntry, IndexType, Operator, Result, Value};
+use crate::storage::fs::Present;
 use crate::storage::traits::index_trait::Index;
 
 // ─────────────────────────────────────────────────────────────
@@ -2809,8 +2810,8 @@ impl HnswIndex {
         let data = inner.serialize_graph();
         // Atomic write: temp file + rename to prevent partial graph files on crash
         let tmp_path = path.with_extension("bin.tmp");
-        std::fs::write(&tmp_path, data)?;
-        std::fs::rename(&tmp_path, path)
+        crate::storage::fs::write(&tmp_path, data)?;
+        crate::storage::fs::rename(&tmp_path, path)
     }
 
     /// Load an HNSW graph from file, returning a fully-reconstructed HnswIndex.
@@ -2827,10 +2828,10 @@ impl HnswIndex {
         ef_construction: usize,
         ef_search: usize,
     ) -> std::io::Result<Option<Self>> {
-        if !path.exists() {
+        if !path.present() {
             return Ok(None);
         }
-        let data = std::fs::read(path)?;
+        let data = crate::storage::fs::read(path)?;
         // m must be >= 2: ln(1)=0 → ml=inf → random_level overflows
         let m = if m < 2 { 2 } else { m };
         match HnswInner::deserialize_graph(&data) {

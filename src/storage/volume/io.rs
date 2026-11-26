@@ -42,37 +42,8 @@ pub(crate) const V4_VERSION: u32 = 1;
 /// directory's, makes them all durable at once. On macOS this is an
 /// `F_BARRIERFSYNC` (a full sync when the file system has no barrier),
 /// where a full sync flushes the drive's cache; elsewhere `sync_data`
-pub(crate) fn sync_ordered(file: &std::fs::File) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::io::AsRawFd;
-        // SAFETY: the descriptor belongs to `file`, open for the whole call, and
-        // F_BARRIERFSYNC takes no argument and touches no memory of ours
-        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } == 0 {
-            return Ok(());
-        }
-        let error = std::io::Error::last_os_error();
-        if !barrier_unsupported(error.raw_os_error()) {
-            return Err(error);
-        }
-        file.sync_all()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        file.sync_data()
-    }
-}
-
-/// Whether a failed barrier means the file system has none, so that a
-/// full sync stands in: the kernel answers EINVAL or ENOTSUP, and an
-/// older kernel hands the request to a file system that does not know
-/// it, which answers ENOTTY; any other error is the write's own
-#[cfg(any(target_os = "macos", all(test, unix)))]
-fn barrier_unsupported(code: Option<i32>) -> bool {
-    matches!(
-        code,
-        Some(libc::EINVAL) | Some(libc::ENOTSUP) | Some(libc::ENOTTY)
-    )
+pub(crate) fn sync_ordered(file: &crate::storage::fs::File) -> std::io::Result<()> {
+    file.sync_ordered()
 }
 
 /// Write a frozen volume to disk atomically (V5 format, LZ4 compressed),
@@ -142,7 +113,7 @@ fn write_volume_file(
     data: Vec<u8>,
 ) -> Result<PathBuf> {
     let table_dir = dir.join(table_name);
-    std::fs::create_dir_all(&table_dir)
+    crate::storage::fs::create_dir_all(&table_dir)
         .map_err(|e| crate::core::Error::internal(format!("failed to create volume dir: {}", e)))?;
 
     let filename = format!("vol_{:016x}.{}", volume_id, VOLUME_EXT);
@@ -151,7 +122,7 @@ fn write_volume_file(
 
     {
         use std::io::Write;
-        let mut f = std::fs::File::create(&tmp_path).map_err(|e| {
+        let mut f = crate::storage::fs::File::create(&tmp_path).map_err(|e| {
             crate::core::Error::internal(format!("failed to create volume tmp file: {}", e))
         })?;
         f.write_all(&data).map_err(|e| {
@@ -163,12 +134,12 @@ fn write_volume_file(
     }
     drop(data);
 
-    std::fs::rename(&tmp_path, &final_path).map_err(|e| {
+    crate::storage::fs::rename(&tmp_path, &final_path).map_err(|e| {
         crate::core::Error::internal(format!("failed to rename volume file: {}", e))
     })?;
 
     #[cfg(not(windows))]
-    if let Ok(d) = std::fs::File::open(&table_dir) {
+    if let Ok(d) = crate::storage::fs::File::open(&table_dir) {
         sync_ordered(&d).map_err(|e| {
             crate::core::Error::internal(format!("failed to fsync volume directory: {}", e))
         })?;
@@ -288,7 +259,7 @@ fn group_geometry(row_count: usize, row_groups: &[super::column::RowGroupMeta]) 
 /// Verify V4 magic and CRC through the opened file.
 /// The deferred block store retains `handle`; `path` is only for errors.
 fn read_volume_v4(
-    file: std::fs::File,
+    file: crate::storage::fs::File,
     handle: std::sync::Arc<super::writer::VolumeFile>,
     path: &Path,
 ) -> Result<FrozenVolume> {
@@ -561,7 +532,7 @@ type BlockChecks = (Vec<Vec<u32>>, Vec<Vec<(u8, u8)>>);
 /// Reads a V5 volume: the footer, the section table and the sections; the
 /// blocks stay in the file, each checked against its CRC when read
 fn read_volume_v5(
-    file: std::fs::File,
+    file: crate::storage::fs::File,
     handle: std::sync::Arc<super::writer::VolumeFile>,
     path: &Path,
 ) -> Result<FrozenVolume> {
@@ -655,8 +626,8 @@ pub fn rewrite_volume_with_group_rows(path: &Path, group_rows: usize) -> Result<
     let (data, _) = serialize_v4_opts(&rewritten, true)
         .map_err(|e| crate::core::Error::internal(format!("rewrite {:?}: {}", path, e)))?;
     let tmp = path.with_extension("vol.tmp");
-    std::fs::write(&tmp, &data)
-        .and_then(|()| std::fs::rename(&tmp, path))
+    crate::storage::fs::write(&tmp, &data)
+        .and_then(|()| crate::storage::fs::rename(&tmp, path))
         .map_err(|e| crate::core::Error::internal(format!("rewrite {:?}: {}", path, e)))?;
     // The manifest beside it records no identity for the V4 file now there
     let segment_id = path
@@ -666,7 +637,7 @@ pub fn rewrite_volume_with_group_rows(path: &Path, group_rows: usize) -> Result<
         .and_then(|hex| u64::from_str_radix(hex, 16).ok())
         .ok_or_else(|| crate::core::Error::internal(format!("rewrite {:?}: no volume id", path)))?;
     let manifest_path = path.with_file_name("manifest.bin");
-    let bytes = std::fs::read(&manifest_path)
+    let bytes = crate::storage::fs::read(&manifest_path)
         .map_err(|e| crate::core::Error::internal(format!("rewrite {:?}: {}", path, e)))?;
     let stored = super::manifest::TableManifest::deserialize(&bytes)
         .map_err(|e| crate::core::Error::internal(format!("rewrite {:?}: {}", path, e)))?;
@@ -737,7 +708,7 @@ pub mod section_kind {
 /// `path`, through a descriptor of its own; no block is read and nothing
 /// goes through or into a cache
 pub fn volume_size_report(path: &Path) -> std::io::Result<SizeReport> {
-    let file = std::fs::File::open(path)?;
+    let file = crate::storage::fs::File::open(path)?;
     let len = file.metadata()?.len();
     super::v5::size_report(len, &|buf, at| super::writer::read_exact_at(&file, buf, at))
 }
@@ -810,7 +781,7 @@ pub fn verify_volume_file(
 /// `verify_volume_file` for a V5 file: the blocks checked, or the first
 /// mismatch as an InvalidData error and the first failed read as its own
 fn verify_v5(
-    file: &std::fs::File,
+    file: &crate::storage::fs::File,
     recorded: Option<&super::writer::FileIdentity>,
 ) -> std::io::Result<usize> {
     use super::format::{
@@ -882,7 +853,7 @@ fn verify_v5(
 /// List all volume files for a table, sorted by volume ID (oldest first).
 pub fn list_volumes(dir: &Path, table_name: &str) -> Vec<PathBuf> {
     let table_dir = dir.join(table_name);
-    let mut volumes: Vec<PathBuf> = match std::fs::read_dir(&table_dir) {
+    let mut volumes: Vec<PathBuf> = match crate::storage::fs::read_dir(&table_dir) {
         Ok(entries) => entries
             .filter_map(|e| e.ok())
             .map(|e| e.path())
@@ -913,7 +884,7 @@ pub fn delete_all_volumes(dir: &Path, table_name: &str) -> Result<()> {
     }
     sides.retire_all();
     // Remove the table directory if empty
-    let _ = std::fs::remove_dir(&table_dir); // OK if not empty
+    let _ = crate::storage::fs::remove_dir(&table_dir); // OK if not empty
     Ok(())
 }
 
@@ -968,18 +939,18 @@ pub(crate) fn forget_volume_ids() {
 /// table's directory: a volume or a side file, loaded or left behind. A
 /// `.tmp` file is a write that never finished and names none
 pub(crate) fn largest_volume_id_named(volumes_dir: &Path) -> u64 {
-    let named = |entry: std::fs::DirEntry| {
+    let named = |entry: crate::storage::fs::DirEntry| {
         let name = entry.file_name();
         let name = name.to_str().filter(|name| !name.ends_with(".tmp"))?;
         let hex = name.strip_prefix("vol_")?.split('.').next()?;
         u64::from_str_radix(hex, 16).ok()
     };
-    let tables = std::fs::read_dir(volumes_dir)
+    let tables = crate::storage::fs::read_dir(volumes_dir)
         .into_iter()
         .flatten()
         .flatten();
     tables
-        .filter_map(|table| std::fs::read_dir(table.path()).ok())
+        .filter_map(|table| crate::storage::fs::read_dir(table.path()).ok())
         .flat_map(|files| files.flatten().filter_map(named))
         .max()
         .unwrap_or(0)
@@ -990,6 +961,7 @@ mod tests {
     use super::super::writer::VolumeBuilder;
     use super::*;
     use crate::core::{DataType, Row, SchemaBuilder, Value};
+    use crate::storage::fs::Present;
 
     #[test]
     fn test_write_and_read_volume() {
@@ -1011,7 +983,7 @@ mod tests {
         let vol = builder.finish().unwrap();
 
         let path = write_volume_to_disk(dir.path(), "test_table", 1, &vol).unwrap();
-        assert!(path.exists());
+        assert!(path.present());
 
         let loaded = read_volume_from_disk(&path).unwrap();
         assert_eq!(loaded.meta.row_count, 2);
@@ -1091,7 +1063,7 @@ mod tests {
         let vol = builder.finish().unwrap();
 
         let path = write_volume_to_disk(dir.path(), "t", 1, &vol).unwrap();
-        let bytes = std::fs::read(&path).unwrap();
+        let bytes = crate::storage::fs::read(&path).unwrap();
         assert_eq!(&bytes[..4], b"STV5");
         assert_eq!(&bytes[bytes.len() - 4..], b"STV5");
 
@@ -1373,7 +1345,7 @@ mod tests {
         let vol = mixed_volume(rows);
         let v4 = write_volume_to_disk_v4(dir.path(), "t", 1, &vol).unwrap();
         let v5 = write_volume_to_disk(dir.path(), "t", 2, &vol).unwrap();
-        assert_eq!(&std::fs::read(&v4).unwrap()[..4], b"STV4");
+        assert_eq!(&crate::storage::fs::read(&v4).unwrap()[..4], b"STV4");
         let (old, new) = (
             read_volume_from_disk(&v4).unwrap(),
             read_volume_from_disk(&v5).unwrap(),
@@ -1508,12 +1480,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vol = mixed_volume(100);
         let path = write_volume_to_disk(dir.path(), "t", 1, &vol).unwrap();
-        let before = std::fs::read(&path).unwrap();
+        let before = crate::storage::fs::read(&path).unwrap();
         let Err(error) = write_volume_to_disk(dir.path(), "t", 1, &vol) else {
             panic!("a volume was written to a second file");
         };
         assert!(error.to_string().contains("already belongs"), "{error}");
-        assert_eq!(std::fs::read(&path).unwrap(), before, "the file changed");
+        assert_eq!(
+            crate::storage::fs::read(&path).unwrap(),
+            before,
+            "the file changed"
+        );
         assert_eq!(read_volume_from_disk(&path).unwrap().meta.row_count, 100);
     }
 
@@ -1538,7 +1514,7 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let path = write_volume_to_disk(dir.path(), "t", 1, &mixed_volume(1_000)).unwrap();
-        let file = std::fs::File::open(&path).unwrap();
+        let file = crate::storage::fs::File::open(&path).unwrap();
         let len = file.metadata().unwrap().len();
         let read_at = |buf: &mut [u8], at: u64| super::super::writer::read_exact_at(&file, buf, at);
         let known = [
@@ -1562,10 +1538,10 @@ mod tests {
             "{:?}",
             verify_volume_file(&handle, None)
         );
-        let mut bytes = std::fs::read(&path).unwrap();
+        let mut bytes = crate::storage::fs::read(&path).unwrap();
         let middle = bytes.len() / 2;
         bytes[middle] ^= 0xFF;
-        std::fs::write(&path, &bytes).unwrap();
+        crate::storage::fs::write(&path, &bytes).unwrap();
         assert!(
             matches!(verify_volume_file(&handle, None), VolumeCheck::Failed(_)),
             "{:?}",
@@ -1599,7 +1575,7 @@ mod tests {
             let left: Vec<_> = dirs
                 .iter()
                 .map(|dir| dir.path().join("t").join(format!("vol_{:016x}.vol", 1)))
-                .filter(|path| path.exists())
+                .filter(|path| path.present())
                 .collect();
             assert_eq!(left, vec![bound[0].clone()], "{targets} targets");
         }
@@ -1612,22 +1588,15 @@ mod sync_tests {
     fn an_ordered_sync_takes_a_file_and_a_directory() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f");
-        std::fs::write(&path, b"x").unwrap();
+        crate::storage::fs::write(&path, b"x").unwrap();
         // Opened for writing, as every caller's file is: Windows refuses
         // to flush a read-only handle
-        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let f = crate::storage::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap();
         super::sync_ordered(&f).unwrap();
         #[cfg(not(windows))]
-        super::sync_ordered(&std::fs::File::open(dir.path()).unwrap()).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_file_system_without_a_barrier_gets_a_full_sync_and_an_io_error_stands() {
-        assert!(super::barrier_unsupported(Some(libc::EINVAL)));
-        assert!(super::barrier_unsupported(Some(libc::ENOTSUP)));
-        assert!(super::barrier_unsupported(Some(libc::ENOTTY)));
-        assert!(!super::barrier_unsupported(Some(libc::EIO)));
-        assert!(!super::barrier_unsupported(None));
+        super::sync_ordered(&crate::storage::fs::File::open(dir.path()).unwrap()).unwrap();
     }
 }

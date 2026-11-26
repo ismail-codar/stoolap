@@ -23,6 +23,7 @@
 
 pub mod config;
 pub mod expression;
+pub mod fs;
 pub mod index;
 pub mod mvcc;
 pub mod statistics;

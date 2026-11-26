@@ -62,7 +62,7 @@ pub struct VolumeFile {
     loaded: parking_lot::Mutex<std::sync::Weak<FrozenVolume>>,
     /// A descriptor kept for block reads while the file is among the
     /// `KEPT_READERS` read most recently
-    reader: parking_lot::Mutex<Option<Arc<std::fs::File>>>,
+    reader: parking_lot::Mutex<Option<Arc<crate::storage::fs::File>>>,
     /// `READ_CLOCK` at the file's last block read
     last_read: std::sync::atomic::AtomicU64,
     /// Set when the file was read as V4, which compaction rewrites as V5
@@ -160,7 +160,7 @@ impl VolumeFile {
             }
             FILE_CLEANED.wait(&mut registry);
         }
-        std::fs::remove_file(path)
+        crate::storage::fs::remove_file(path)
     }
 
     pub(crate) fn load(self: &Arc<Self>) -> Result<Arc<FrozenVolume>> {
@@ -183,16 +183,16 @@ impl VolumeFile {
 
     /// Opens the file at the path it is now, holding the path lock across
     /// the open so a rename cannot land between the two
-    pub(super) fn open(&self) -> std::io::Result<std::fs::File> {
+    pub(super) fn open(&self) -> std::io::Result<crate::storage::fs::File> {
         #[cfg(feature = "test-failpoints")]
         crate::test_failpoints::volume_file_opened();
-        std::fs::File::open(&*self.path.read())
+        crate::storage::fs::File::open(&*self.path.read())
     }
 
     /// A descriptor for block reads, kept while the file is among the
     /// `KEPT_READERS` read most recently; a rename or a retire leaves an
     /// open descriptor reading the same file
-    pub(super) fn block_reader(self: &Arc<Self>) -> std::io::Result<Arc<std::fs::File>> {
+    pub(super) fn block_reader(self: &Arc<Self>) -> std::io::Result<Arc<crate::storage::fs::File>> {
         use std::sync::atomic::Ordering;
         let now = READ_CLOCK.fetch_add(1, Ordering::Relaxed);
         self.last_read.store(now, Ordering::Relaxed);
@@ -203,14 +203,14 @@ impl VolumeFile {
         // registry a move holds); at most `KEPT_READERS + 1`, on the stack
         let mut upgraded: smallvec::SmallVec<[Arc<VolumeFile>; UPGRADED_ON_STACK]> =
             smallvec::SmallVec::new();
-        let mut evicted: Option<(Arc<VolumeFile>, Option<Arc<std::fs::File>>)> = None;
+        let mut evicted: Option<(Arc<VolumeFile>, Option<Arc<crate::storage::fs::File>>)> = None;
         let file = {
             // Opened and kept under the path lock, so a move, which holds
             // it, never meets a descriptor kept after it gave them up
             let path = self.path.read();
             #[cfg(feature = "test-failpoints")]
             crate::test_failpoints::volume_file_opened();
-            let file = Arc::new(std::fs::File::open(&*path)?);
+            let file = Arc::new(crate::storage::fs::File::open(&*path)?);
             let mut open = OPEN_READERS.lock();
             let mut slot = self.reader.lock();
             if let Some(kept) = &*slot {
@@ -345,7 +345,7 @@ impl Drop for VolumeFile {
             registry.files.remove(&path);
         }
         if self.retired.load(std::sync::atomic::Ordering::Acquire) {
-            let _ = std::fs::remove_file(&path);
+            let _ = crate::storage::fs::remove_file(&path);
         }
         FILE_CLEANED.notify_all();
         drop(registry);
@@ -414,7 +414,13 @@ impl ReadAhead {
     /// the window starts at 4 blocks and 1 MiB and doubles with the run, a
     /// block past the bytes left advised only in part. A read that does not
     /// follow the last advises nothing: a pruned scan reads only its blocks
-    fn read(&mut self, file: &std::fs::File, offsets: &[u64], lens: &[usize], group: usize) {
+    fn read(
+        &mut self,
+        file: &crate::storage::fs::File,
+        offsets: &[u64],
+        lens: &[usize],
+        group: usize,
+    ) {
         let first = group + 1;
         let follows = self.next == group && group > 0;
         self.next = first;
@@ -451,74 +457,19 @@ thread_local! {
 
 /// Asks the OS to start reading `len` bytes at `offset`; a hint, so a
 /// refusal is ignored, and a platform without one does nothing
-fn advise_read(file: &std::fs::File, offset: u64, len: usize) {
+fn advise_read(file: &crate::storage::fs::File, offset: u64, len: usize) {
     #[cfg(test)]
     ADVISED.with(|advised| advised.borrow_mut().push((offset, len)));
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::io::AsRawFd;
-        let mut advice = libc::radvisory {
-            ra_offset: offset as libc::off_t,
-            ra_count: len.min(i32::MAX as usize) as libc::c_int,
-        };
-        // SAFETY: the descriptor is open for the call's duration, held by
-        // `file`, and F_RDADVISE reads only the radvisory it is given
-        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDADVISE, &mut advice) };
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        use std::os::unix::io::AsRawFd;
-        // SAFETY: the descriptor is open for the call's duration, held by
-        // `file`; the call takes plain integers
-        unsafe {
-            libc::posix_fadvise(
-                file.as_raw_fd(),
-                offset as libc::off_t,
-                len as libc::off_t,
-                libc::POSIX_FADV_WILLNEED,
-            )
-        };
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
-    let _ = (file, offset, len);
+    file.advise_read(offset, len);
 }
 
 /// Reads `buf.len()` bytes at `offset` without moving a shared cursor
 pub(crate) fn read_exact_at(
-    file: &std::fs::File,
+    file: &crate::storage::fs::File,
     buf: &mut [u8],
     offset: u64,
 ) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        file.read_exact_at(buf, offset)
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileExt;
-        let mut done = 0;
-        while done < buf.len() {
-            let n = file.seek_read(&mut buf[done..], offset + done as u64)?;
-            if n == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "volume file ends inside a block",
-                ));
-            }
-            done += n;
-        }
-        Ok(())
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        // WASI has no stable positional read; every caller reads through a
-        // handle it opened itself, so moving its cursor moves no one else's
-        use std::io::{Read, Seek, SeekFrom};
-        let mut file = file;
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(buf)
-    }
+    file.read_exact_at(buf, offset)
 }
 
 /// The entries of a volume's dictionary columns, one run after another in
@@ -5110,7 +5061,7 @@ mod tests {
     fn a_retired_file_goes_when_its_last_holder_lets_go() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("v.vol");
-        std::fs::write(&path, b"x").unwrap();
+        crate::storage::fs::write(&path, b"x").unwrap();
 
         let reader = VolumeFile::shared(&path);
         VolumeFile::shared(&path).retire();
@@ -5128,7 +5079,7 @@ mod tests {
         for retired in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("v.vol");
-            std::fs::write(&path, b"old").unwrap();
+            crate::storage::fs::write(&path, b"old").unwrap();
             let old = VolumeFile::shared(&path);
             if retired {
                 old.retire();
@@ -5141,11 +5092,11 @@ mod tests {
             }
             let new = VolumeFile::shared_in(&path, &mut registry);
             let exists = path.exists();
-            std::fs::write(&path, b"new").unwrap();
+            crate::storage::fs::write(&path, b"new").unwrap();
             drop(registry);
             dropping.join().unwrap();
             assert_eq!(exists, !retired);
-            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            assert_eq!(crate::storage::fs::read(&path).unwrap(), b"new");
             drop(new);
         }
     }
@@ -5155,8 +5106,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let old_dir = dir.path().join("old");
         let new_dir = dir.path().join("new");
-        std::fs::create_dir(&old_dir).unwrap();
-        std::fs::write(old_dir.join("v.vol"), b"x").unwrap();
+        crate::storage::fs::create_dir(&old_dir).unwrap();
+        crate::storage::fs::write(old_dir.join("v.vol"), b"x").unwrap();
         let file = VolumeFile::shared(&old_dir.join("v.vol"));
         let reader = Arc::clone(&file);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -5173,7 +5124,7 @@ mod tests {
             assert!(rx
                 .recv_timeout(std::time::Duration::from_millis(200))
                 .is_err());
-            std::fs::rename(&old_dir, &new_dir)
+            crate::storage::fs::rename(&old_dir, &new_dir)
         })
         .unwrap();
         let opened = read.lock().take().unwrap().join().unwrap();
@@ -5186,14 +5137,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let old_dir = dir.path().join("old");
         let new_dir = dir.path().join("new");
-        std::fs::create_dir(&old_dir).unwrap();
-        std::fs::write(old_dir.join("v.vol"), b"x").unwrap();
+        crate::storage::fs::create_dir(&old_dir).unwrap();
+        crate::storage::fs::write(old_dir.join("v.vol"), b"x").unwrap();
         let file = VolumeFile::shared(&old_dir.join("v.vol"));
         file.retire();
         let moved = std::thread::spawn(move || {
             VolumeFile::relocate(&old_dir, &new_dir, || {
                 drop(file);
-                std::fs::rename(&old_dir, &new_dir)
+                crate::storage::fs::rename(&old_dir, &new_dir)
             })
             .unwrap();
             new_dir
@@ -5228,8 +5179,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let old_dir = dir.path().join("old");
         let new_dir = dir.path().join("new");
-        std::fs::create_dir(&old_dir).unwrap();
-        std::fs::write(old_dir.join("v.vol"), b"x").unwrap();
+        crate::storage::fs::create_dir(&old_dir).unwrap();
+        crate::storage::fs::write(old_dir.join("v.vol"), b"x").unwrap();
         let file = VolumeFile::shared(&old_dir.join("v.vol"));
         file.retire();
         // A block read keeps a descriptor the move must not meet
@@ -5268,7 +5219,7 @@ mod tests {
                     descriptors_open(ino) == 0,
                     "the letting-go file kept its descriptor open during the move"
                 );
-                std::fs::rename(from, to)
+                crate::storage::fs::rename(from, to)
             });
             result.unwrap();
             assert!(held.is_empty());
@@ -5742,7 +5693,7 @@ mod tests {
     /// after one reader reads `reads` of a column of `groups` blocks of
     /// `len` bytes each
     fn advised_ahead(reads: &[usize], groups: usize, len: usize) -> (usize, Vec<(u64, usize)>) {
-        let file = tempfile::tempfile().unwrap();
+        let file = crate::storage::fs::File::from(tempfile::tempfile().unwrap());
         let lens = vec![len; groups];
         let offsets: Vec<u64> = (0..groups as u64).map(|g| g * len as u64).collect();
         let mut ahead = ReadAhead::default();
@@ -5848,7 +5799,7 @@ mod tests {
 
     #[test]
     fn readers_of_one_store_keep_their_own_runs() {
-        let file = tempfile::tempfile().unwrap();
+        let file = crate::storage::fs::File::from(tempfile::tempfile().unwrap());
         let lens = vec![100; 500];
         let offsets: Vec<u64> = (0..500u64).map(|g| g * 100).collect();
         let (mut a, mut b) = (ReadAhead::default(), ReadAhead::default());
@@ -5869,7 +5820,7 @@ mod tests {
         let place = |name: &str, order: &[u32], crc_off: u32| {
             let bytes: Vec<u8> = order.iter().flat_map(|p| p.to_le_bytes()).collect();
             let path = dir.path().join(name);
-            std::fs::write(&path, &bytes).unwrap();
+            crate::storage::fs::write(&path, &bytes).unwrap();
             LocatorPlace {
                 file: VolumeFile::shared(&path),
                 at: 0,

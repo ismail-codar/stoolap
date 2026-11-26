@@ -19,8 +19,8 @@
 //!
 
 use crate::common::time_compat::{SystemTime, UNIX_EPOCH};
+use crate::storage::fs::{self, File, OpenOptions, Present};
 use parking_lot::Mutex;
-use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -1084,7 +1084,7 @@ impl WALManager {
     ///
     /// This ensures no data is lost if a crash occurs during truncation.
     fn recover_interrupted_truncation(wal_dir: &Path) -> Result<()> {
-        if !wal_dir.exists() {
+        if !wal_dir.present() {
             return Ok(());
         }
 
@@ -3124,7 +3124,7 @@ mod tests {
 
         // Verify checkpoint file exists
         let checkpoint_path = wal_path.join("checkpoint.meta");
-        assert!(checkpoint_path.exists());
+        assert!(checkpoint_path.present());
 
         wal.close().unwrap();
     }
@@ -3891,7 +3891,7 @@ mod tests {
         }
 
         // Count files before rotation
-        let files_before: Vec<_> = std::fs::read_dir(&wal_path)
+        let files_before: Vec<_> = crate::storage::fs::read_dir(&wal_path)
             .unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().ends_with(".log"))
@@ -3926,7 +3926,7 @@ mod tests {
         }
 
         // Count files after rotation (should be 2)
-        let files_after: Vec<_> = std::fs::read_dir(&wal_path)
+        let files_after: Vec<_> = crate::storage::fs::read_dir(&wal_path)
             .unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().ends_with(".log"))

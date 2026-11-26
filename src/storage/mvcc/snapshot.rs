@@ -19,8 +19,8 @@
 //! entries after the snapshot LSN.
 //!
 
+use crate::storage::fs::{self, File, OpenOptions, Present};
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -1424,7 +1424,7 @@ impl DiskVersionStore {
     pub fn cleanup_old_snapshots(&self, keep_count: usize) -> Result<()> {
         let snapshot_dir = self.snapshot_dir();
 
-        if !snapshot_dir.exists() {
+        if !snapshot_dir.present() {
             return Ok(());
         }
 
@@ -1480,7 +1480,7 @@ impl DiskVersionStore {
             // Without the marker, the .vol may be the only copy of cold data.
             let vol_path = snap_file.with_extension("vol");
             let marker_path = snap_file.with_extension("vol.promoted");
-            if marker_path.exists() {
+            if marker_path.present() {
                 let _ = fs::remove_file(&vol_path);
                 let _ = fs::remove_file(&marker_path);
             }

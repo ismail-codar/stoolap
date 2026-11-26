@@ -24,7 +24,7 @@
 //! place. The finished volume has its metadata resident and its columns
 //! backed by the file, read a group at a time.
 
-use std::fs::File;
+use crate::storage::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -306,7 +306,7 @@ impl VolumeFileWriter {
         format: impl Into<BlockFormat>,
     ) -> Result<Self> {
         let table_dir = dir.join(table_name);
-        std::fs::create_dir_all(&table_dir)
+        crate::storage::fs::create_dir_all(&table_dir)
             .map_err(|e| io_error("failed to create volume dir", e))?;
         let final_path =
             table_dir.join(format!("vol_{:016x}.{}", volume_id, super::io::VOLUME_EXT));
@@ -322,7 +322,7 @@ impl VolumeFileWriter {
         format: impl Into<BlockFormat>,
     ) -> Result<Self> {
         let blocks_path = block_file_path(&final_path);
-        let blocks = std::fs::OpenOptions::new()
+        let blocks = crate::storage::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
@@ -760,7 +760,7 @@ impl VolumeFileWriter {
             super::io::sync_ordered(&file)
                 .map_err(|e| io_error("failed to fsync volume tmp file", e))?;
         }
-        std::fs::rename(&self.blocks_path, &self.final_path)
+        crate::storage::fs::rename(&self.blocks_path, &self.final_path)
             .map_err(|e| io_error("failed to rename volume file", e))?;
         // From here the final file exists; whatever fails until the volume
         // is handed over removes it, since nothing has published it
@@ -775,7 +775,7 @@ impl VolumeFileWriter {
                 Ok((volume, self.final_path.clone()))
             }
             Err(error) => {
-                let _ = std::fs::remove_file(&self.final_path);
+                let _ = crate::storage::fs::remove_file(&self.final_path);
                 Err(error)
             }
         }
@@ -882,7 +882,7 @@ impl Drop for VolumeFileWriter {
     fn drop(&mut self) {
         if !self.finished {
             self.blocks = None;
-            let _ = std::fs::remove_file(&self.blocks_path);
+            let _ = crate::storage::fs::remove_file(&self.blocks_path);
         }
     }
 }
@@ -901,7 +901,7 @@ mod tests {
     fn row_by_row(volume: &FrozenVolume, volume_id: u64) -> Vec<u8> {
         let dir = tempfile::tempdir().unwrap();
         let path = write_volume_to_disk(dir.path(), "t", volume_id, volume).unwrap();
-        std::fs::read(path).unwrap()
+        crate::storage::fs::read(path).unwrap()
     }
 
     type Layout = (
@@ -1195,7 +1195,7 @@ mod tests {
         let schema = schema();
         for (rows, batch) in [(500, 64), (500, 500), (3, 1)] {
             let (want, volume, path, _dir) = written(&schema, rows, batch);
-            let got = std::fs::read(&path).unwrap();
+            let got = crate::storage::fs::read(&path).unwrap();
             assert_eq!(got.len(), want.len(), "{rows} rows in batches of {batch}");
             assert!(
                 layout(&got) == layout(&want),
@@ -1281,7 +1281,7 @@ mod tests {
             start = end;
         }
         let (volume, path) = writer.finish().unwrap();
-        assert!(layout(&std::fs::read(&path).unwrap()) == layout(&want));
+        assert!(layout(&crate::storage::fs::read(&path).unwrap()) == layout(&want));
         assert_eq!(volume.meta.row_groups.len(), 3);
         assert_eq!(
             volume
@@ -1417,10 +1417,10 @@ mod tests {
             .build();
         let (_, volume, path, dir) = written(&schema, 200, 50);
         drop(volume);
-        let intact = std::fs::read(&path).unwrap();
+        let intact = crate::storage::fs::read(&path).unwrap();
         let mut bytes = intact.clone();
         bytes[crate::storage::volume::v5::HEADER_LEN as usize] ^= 0xff;
-        std::fs::write(&path, &bytes).unwrap();
+        crate::storage::fs::write(&path, &bytes).unwrap();
         let damaged = read_volume_from_disk(&path).unwrap();
         let Err(error) = damaged
             .columns
@@ -1435,7 +1435,7 @@ mod tests {
         let mut bytes = intact;
         let footer = bytes.len() - 8;
         bytes[footer] ^= 0xff;
-        std::fs::write(&path, &bytes).unwrap();
+        crate::storage::fs::write(&path, &bytes).unwrap();
         assert!(read_volume_from_disk(&path).is_err());
 
         let mut writer = VolumeFileWriter::new(dir.path(), "t", 11, &schema, 10, true).unwrap();
@@ -1639,7 +1639,7 @@ mod tests {
             }
         }
         let (volume, path) = writer.finish().unwrap();
-        let bytes = std::fs::read(&path).unwrap();
+        let bytes = crate::storage::fs::read(&path).unwrap();
         (volume, bytes, path, dir)
     }
 

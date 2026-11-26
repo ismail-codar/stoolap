@@ -19,6 +19,7 @@
 
 use crate::common::{CompactArc, I64Map, SmartString, StringMap};
 use crate::common::{KeyMap, KeySet};
+use crate::storage::fs::Present;
 use parking_lot::{Condvar, Mutex, RwLock};
 use smallvec::SmallVec;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -776,7 +777,7 @@ const SNAPSHOT_META_VERSION: u32 = 1;
 
 /// Read binary snapshot metadata, returns the LSN or 0 if invalid/not found
 fn read_snapshot_metadata(path: &std::path::Path) -> u64 {
-    let data = match std::fs::read(path) {
+    let data = match crate::storage::fs::read(path) {
         Ok(d) => d,
         Err(_) => return 0,
     };
@@ -823,7 +824,7 @@ fn rename_snapshot(
     if crate::test_failpoints::snapshot_rename_fails() {
         return Err(std::io::Error::other("failpoint: snapshot rename"));
     }
-    std::fs::rename(temp_path, final_path)
+    crate::storage::fs::rename(temp_path, final_path)
 }
 
 /// Write binary snapshot metadata (atomic via temp file + rename)
@@ -855,7 +856,7 @@ fn write_snapshot_metadata(path: &std::path::Path, lsn: u64) -> Result<()> {
     // Write atomically using temp file and rename
     let temp_path = path.with_extension("bin.tmp");
 
-    let mut file = std::fs::File::create(&temp_path).map_err(|e| {
+    let mut file = crate::storage::fs::File::create(&temp_path).map_err(|e| {
         Error::internal(format!(
             "failed to create snapshot metadata temp file: {}",
             e
@@ -869,14 +870,14 @@ fn write_snapshot_metadata(path: &std::path::Path, lsn: u64) -> Result<()> {
         .map_err(|e| Error::internal(format!("failed to sync snapshot metadata: {}", e)))?;
 
     // Atomic rename
-    std::fs::rename(&temp_path, path)
+    crate::storage::fs::rename(&temp_path, path)
         .map_err(|e| Error::internal(format!("failed to rename snapshot metadata: {}", e)))?;
 
     // Sync directory to ensure rename is durable.
     // Windows does not support opening directories for fsync.
     #[cfg(not(windows))]
     if let Some(parent) = path.parent()
-        && let Ok(dir_file) = std::fs::File::open(parent)
+        && let Ok(dir_file) = crate::storage::fs::File::open(parent)
     {
         let _ = dir_file.sync_all();
     }
@@ -888,9 +889,13 @@ fn write_snapshot_metadata(path: &std::path::Path, lsn: u64) -> Result<()> {
 /// `vol_dir`: the migration starts only when it holds none, and one left
 /// without a manifest would make the next open skip the snapshots
 fn remove_migration_volumes(vol_dir: &std::path::Path) {
-    for entry in std::fs::read_dir(vol_dir).into_iter().flatten().flatten() {
+    for entry in crate::storage::fs::read_dir(vol_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
         if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-            let _ = std::fs::remove_dir_all(entry.path());
+            let _ = crate::storage::fs::remove_dir_all(entry.path());
         }
     }
 }
@@ -899,7 +904,7 @@ fn remove_migration_volumes(vol_dir: &std::path::Path) {
 fn read_snapshot_lsn(snapshot_dir: &std::path::Path) -> u64 {
     // First try new binary format
     let bin_path = snapshot_dir.join("snapshot_meta.bin");
-    if bin_path.exists() {
+    if bin_path.present() {
         let lsn = read_snapshot_metadata(&bin_path);
         if lsn > 0 {
             return lsn;
@@ -908,8 +913,8 @@ fn read_snapshot_lsn(snapshot_dir: &std::path::Path) -> u64 {
 
     // Fall back to old JSON format for backward compatibility
     let json_path = snapshot_dir.join("snapshot_meta.json");
-    if json_path.exists()
-        && let Ok(content) = std::fs::read_to_string(&json_path)
+    if json_path.present()
+        && let Ok(content) = crate::storage::fs::read_to_string(&json_path)
     {
         return content
             .trim()
@@ -1348,7 +1353,7 @@ fn remove_dropped_table_files(
     if let Some(mgr) = mgr {
         mgr.retire()?;
     }
-    let _ = std::fs::remove_dir(vol_dir.join(table_name));
+    let _ = crate::storage::fs::remove_dir(vol_dir.join(table_name));
     Ok(())
 }
 
@@ -1561,8 +1566,8 @@ impl MVCCEngine {
             // Legacy snapshots: only used when volumes/ does NOT exist.
             // This handles migration from pre-volume databases.
             let has_legacy_snapshots = volume_lsn.is_none()
-                && snapshot_dir.exists()
-                && std::fs::read_dir(&snapshot_dir)
+                && snapshot_dir.present()
+                && crate::storage::fs::read_dir(&snapshot_dir)
                     .ok()
                     .map(|entries| {
                         entries
@@ -1658,7 +1663,7 @@ impl MVCCEngine {
                 // (no ddl-*.bin). If DDL metadata exists, these are user-created
                 // backup snapshots from PRAGMA SNAPSHOT that should be kept.
                 let snapshot_dir = pm.path().join("snapshots");
-                let is_user_backup = std::fs::read_dir(&snapshot_dir)
+                let is_user_backup = crate::storage::fs::read_dir(&snapshot_dir)
                     .ok()
                     .is_some_and(|entries| {
                         entries.filter_map(|e| e.ok()).any(|e| {
@@ -1667,7 +1672,8 @@ impl MVCCEngine {
                             })
                         })
                     });
-                if !is_user_backup && let Err(e) = std::fs::remove_dir_all(&snapshot_dir) {
+                if !is_user_backup && let Err(e) = crate::storage::fs::remove_dir_all(&snapshot_dir)
+                {
                     eprintln!("Warning: failed to remove snapshots/: {}", e);
                 }
 
@@ -1879,7 +1885,7 @@ impl MVCCEngine {
         };
 
         let snapshot_dir = pm.path().join("snapshots");
-        if !snapshot_dir.exists() {
+        if !snapshot_dir.present() {
             return Ok(0); // No snapshots directory
         }
 
@@ -1895,7 +1901,7 @@ impl MVCCEngine {
         let mut any_snapshot_loaded = false;
 
         // Find and load table snapshots
-        let table_dirs = match std::fs::read_dir(&snapshot_dir) {
+        let table_dirs = match crate::storage::fs::read_dir(&snapshot_dir) {
             Ok(entries) => entries,
             Err(_) => return Ok(0),
         };
@@ -1913,10 +1919,10 @@ impl MVCCEngine {
             let snapshot_paths = Self::find_snapshots_newest_first(&entry.path());
             for snapshot_path in &snapshot_paths {
                 let vol_path = snapshot_path.with_extension("vol");
-                let has_vol = vol_path.exists();
+                let has_vol = vol_path.present();
 
                 // Use volume loading for large snapshots (>16MB) or if a .vol file exists
-                let file_size = std::fs::metadata(snapshot_path)
+                let file_size = crate::storage::fs::metadata(snapshot_path)
                     .map(|m| m.len())
                     .unwrap_or(0);
                 let use_volume = has_vol || file_size > 16 * 1024 * 1024;
@@ -1961,7 +1967,7 @@ impl MVCCEngine {
         // replay_two_phase to skip entries that need to be replayed.
         if !any_snapshot_loaded {
             let checkpoint_path = pm.path().join("wal").join("checkpoint.meta");
-            let _ = std::fs::remove_file(checkpoint_path);
+            let _ = crate::storage::fs::remove_file(checkpoint_path);
             return Ok(0);
         }
 
@@ -1985,7 +1991,7 @@ impl MVCCEngine {
     /// Find snapshot files in a directory, sorted newest-first.
     /// Returns all snapshot-*.bin files so the caller can try fallbacks if the latest is corrupt.
     fn find_snapshots_newest_first(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-        let mut snapshots: Vec<std::path::PathBuf> = match std::fs::read_dir(dir) {
+        let mut snapshots: Vec<std::path::PathBuf> = match crate::storage::fs::read_dir(dir) {
             Ok(entries) => entries
                 .filter_map(|e| e.ok())
                 .map(|e| e.path())
@@ -2070,7 +2076,7 @@ impl MVCCEngine {
         let vol_path = snapshot_path.with_extension("vol");
 
         // Try loading a pre-built volume file first (instant startup)
-        if vol_path.exists() {
+        if vol_path.present() {
             let volume = match crate::storage::volume::io::read_volume_from_disk(&vol_path) {
                 Ok(volume) => volume,
                 Err(e) => return Ok(Err(e)),
@@ -2227,7 +2233,7 @@ impl MVCCEngine {
             _ => return None,
         };
 
-        if !vol_path.exists() {
+        if !vol_path.present() {
             return None;
         }
 
@@ -2236,7 +2242,7 @@ impl MVCCEngine {
         // the same segment_id as the standalone copy — preventing double-load.
         // A copy a RESTORE removed since is made again under the same id
         let marker_path = vol_path.with_extension("vol.promoted");
-        let marked = std::fs::read_to_string(&marker_path)
+        let marked = crate::storage::fs::read_to_string(&marker_path)
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok());
 
@@ -2245,12 +2251,12 @@ impl MVCCEngine {
         if let Some(volume_id) = marked
             && table_vol_dir
                 .join(format!("vol_{:016x}.vol", volume_id))
-                .exists()
+                .present()
         {
             return Some(volume_id);
         }
 
-        if let Err(e) = std::fs::create_dir_all(&table_vol_dir) {
+        if let Err(e) = crate::storage::fs::create_dir_all(&table_vol_dir) {
             eprintln!(
                 "Warning: Failed to create standalone volume dir for {}: {}",
                 table_name, e
@@ -2268,7 +2274,7 @@ impl MVCCEngine {
         let tmp_path = table_vol_dir.join(format!("{}.tmp", dest_name));
 
         // Use fs::copy for streaming kernel-level copy (no userspace memory spike)
-        let copied = std::fs::copy(vol_path, &tmp_path);
+        let copied = crate::storage::fs::copy(vol_path, &tmp_path);
         #[cfg(feature = "test-failpoints")]
         let copied = match crate::test_failpoints::SNAPSHOT_VOLUME_COPY_FAIL.load(Ordering::Acquire)
         {
@@ -2284,7 +2290,7 @@ impl MVCCEngine {
         }
         // Ensure data is durable before rename, preventing zero-length files after crash.
         // Open with write access — Windows requires it for sync_all().
-        if let Err(e) = std::fs::OpenOptions::new()
+        if let Err(e) = crate::storage::fs::OpenOptions::new()
             .write(true)
             .open(&tmp_path)
             .and_then(|f| f.sync_all())
@@ -2293,23 +2299,23 @@ impl MVCCEngine {
                 "Warning: Failed to sync standalone volume for {}: {}",
                 table_name, e
             );
-            let _ = std::fs::remove_file(&tmp_path);
+            let _ = crate::storage::fs::remove_file(&tmp_path);
             return None;
         }
-        if let Err(e) = std::fs::rename(&tmp_path, &dest_path) {
+        if let Err(e) = crate::storage::fs::rename(&tmp_path, &dest_path) {
             eprintln!(
                 "Warning: Failed to rename standalone volume for {}: {}",
                 table_name, e
             );
-            let _ = std::fs::remove_file(&tmp_path);
+            let _ = crate::storage::fs::remove_file(&tmp_path);
             return None;
         }
 
         // Write marker with the volume_id so subsequent opens register
         // with the same segment_id as the standalone copy.
         // Fsync the marker to prevent re-promotion (and duplicate volumes) after crash.
-        if std::fs::write(&marker_path, volume_id.to_string()).is_ok() {
-            let _ = std::fs::OpenOptions::new()
+        if crate::storage::fs::write(&marker_path, volume_id.to_string()).is_ok() {
+            let _ = crate::storage::fs::OpenOptions::new()
                 .write(true)
                 .open(&marker_path)
                 .and_then(|f| f.sync_all());
@@ -2684,19 +2690,19 @@ impl MVCCEngine {
                 let hnsw_graph_path = if index_meta.index_type == crate::core::IndexType::Hnsw {
                     if let Some(ref pm) = *self.persistence {
                         let dir = pm.path().join("snapshots").join(&table_name);
-                        if dir.exists() {
+                        if dir.present() {
                             // Look up the timestamp of the loaded snapshot
                             let ts = self.snapshot_timestamps.read().get(&table_name).cloned();
                             if let Some(ts) = ts {
                                 // Try timestamped file first (new format)
                                 let timestamped =
                                     dir.join(format!("hnsw_{}-{}.bin", index_meta.name, ts));
-                                if timestamped.exists() {
+                                if timestamped.present() {
                                     Some(timestamped)
                                 } else {
                                     // Backwards compat: try old non-timestamped format
                                     let old = dir.join(format!("hnsw_{}.bin", index_meta.name));
-                                    if old.exists() {
+                                    if old.present() {
                                         Some(old)
                                     } else {
                                         None
@@ -2705,7 +2711,7 @@ impl MVCCEngine {
                             } else {
                                 // No snapshot loaded (pure WAL replay), try old format
                                 let old = dir.join(format!("hnsw_{}.bin", index_meta.name));
-                                if old.exists() {
+                                if old.present() {
                                     Some(old)
                                 } else {
                                     None
@@ -4340,11 +4346,11 @@ impl MVCCEngine {
 
         for table_name in &table_names {
             let table_dir = vol_dir.join(table_name);
-            if let Ok(entries) = std::fs::read_dir(&table_dir) {
+            if let Ok(entries) = crate::storage::fs::read_dir(&table_dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if path.extension().and_then(|e| e.to_str()) == Some("dv") {
-                        let _ = std::fs::remove_file(&path);
+                        let _ = crate::storage::fs::remove_file(&path);
                     }
                 }
             }
@@ -4445,7 +4451,7 @@ impl MVCCEngine {
         };
 
         let vol_dir = pm.path().join("volumes");
-        let entries = match std::fs::read_dir(&vol_dir) {
+        let entries = match crate::storage::fs::read_dir(&vol_dir) {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => {
@@ -4523,7 +4529,7 @@ impl MVCCEngine {
             // No manifests found, remove checkpoint.meta if present
             // to ensure full WAL replay
             let checkpoint_path = pm.path().join("wal").join("checkpoint.meta");
-            let _ = std::fs::remove_file(checkpoint_path);
+            let _ = crate::storage::fs::remove_file(checkpoint_path);
             return Ok(Some(0));
         }
 
@@ -4545,11 +4551,11 @@ impl MVCCEngine {
         };
 
         let vol_dir = pm.path().join("volumes");
-        if !vol_dir.exists() {
+        if !vol_dir.present() {
             return;
         }
 
-        let entries = match std::fs::read_dir(&vol_dir) {
+        let entries = match crate::storage::fs::read_dir(&vol_dir) {
             Ok(e) => e,
             Err(_) => return,
         };
@@ -4647,11 +4653,11 @@ impl MVCCEngine {
         };
 
         let vol_dir = pm.path().join("volumes");
-        if !vol_dir.exists() {
+        if !vol_dir.present() {
             return unreadable;
         }
 
-        let entries = match std::fs::read_dir(&vol_dir) {
+        let entries = match crate::storage::fs::read_dir(&vol_dir) {
             Ok(e) => e,
             Err(_) => return unreadable,
         };
@@ -4668,7 +4674,7 @@ impl MVCCEngine {
             // manifest (these files may be the only copy). An empty manager
             // would treat every segment as an orphan and delete it, so leave
             // the files untouched instead.
-            if !vol_dir.join(&table_name).join("manifest.bin").exists() {
+            if !vol_dir.join(&table_name).join("manifest.bin").present() {
                 continue;
             }
 
@@ -4686,7 +4692,7 @@ impl MVCCEngine {
                 // Orphan .vol files (from compaction or crash) are cleaned up
                 // without being deserialized.
                 if stable_id == 0 {
-                    let _ = std::fs::remove_file(&path);
+                    let _ = crate::storage::fs::remove_file(&path);
                     sides.retire_for(&path);
                     continue;
                 }
@@ -4694,7 +4700,7 @@ impl MVCCEngine {
                     continue;
                 }
                 if !mgr.manifest_has_segment(stable_id) {
-                    let _ = std::fs::remove_file(&path);
+                    let _ = crate::storage::fs::remove_file(&path);
                     sides.retire_for(&path);
                     continue;
                 }
@@ -5692,7 +5698,7 @@ impl MVCCEngine {
         }
 
         let snapshot_dir = pm.path().join("snapshots");
-        if let Err(e) = std::fs::create_dir_all(&snapshot_dir) {
+        if let Err(e) = crate::storage::fs::create_dir_all(&snapshot_dir) {
             return Err(Error::internal(format!(
                 "failed to create snapshot directory: {}",
                 e
@@ -5778,7 +5784,7 @@ impl MVCCEngine {
 
         for (table_name, schema) in schemas.iter() {
             let table_snapshot_dir = snapshot_dir.join(table_name);
-            if let Err(e) = std::fs::create_dir_all(&table_snapshot_dir) {
+            if let Err(e) = crate::storage::fs::create_dir_all(&table_snapshot_dir) {
                 eprintln!(
                     "Warning: Failed to create snapshot directory for {}: {}",
                     table_name, e
@@ -6013,7 +6019,9 @@ impl MVCCEngine {
                         table_name, e
                     );
                     for (orig_temp, renamed_final) in renamed_successfully.iter().rev() {
-                        if let Err(rollback_err) = std::fs::rename(renamed_final, orig_temp) {
+                        if let Err(rollback_err) =
+                            crate::storage::fs::rename(renamed_final, orig_temp)
+                        {
                             eprintln!(
                                 "Critical: Failed to rollback snapshot rename {:?} -> {:?}: {}",
                                 renamed_final, orig_temp, rollback_err
@@ -6032,7 +6040,7 @@ impl MVCCEngine {
             #[cfg(not(windows))]
             if all_succeeded {
                 for dir in &dirs_to_sync {
-                    if let Ok(dir_file) = std::fs::File::open(dir) {
+                    if let Ok(dir_file) = crate::storage::fs::File::open(dir) {
                         let _ = dir_file.sync_all();
                     }
                 }
@@ -6042,7 +6050,7 @@ impl MVCCEngine {
         // Phase 3: Cleanup on failure
         if !all_succeeded {
             for (temp_path, _, _) in &pending_snapshots {
-                let _ = std::fs::remove_file(temp_path);
+                let _ = crate::storage::fs::remove_file(temp_path);
             }
             return Err(Error::internal(
                 "snapshot creation failed, all temp files cleaned up",
@@ -6114,19 +6122,19 @@ impl MVCCEngine {
             let ddl_path = snapshot_dir.join(format!("ddl-{}.bin", timestamp));
             let ddl_tmp = snapshot_dir.join(format!("ddl-{}.bin.tmp", timestamp));
             let ddl_result = (|| -> std::io::Result<()> {
-                let f = std::fs::File::create(&ddl_tmp)?;
+                let f = crate::storage::fs::File::create(&ddl_tmp)?;
                 std::io::Write::write_all(&mut &f, &ddl_buf)?;
                 f.sync_all()?;
-                std::fs::rename(&ddl_tmp, &ddl_path)?;
+                crate::storage::fs::rename(&ddl_tmp, &ddl_path)?;
                 #[cfg(not(windows))]
-                if let Ok(dir) = std::fs::File::open(&snapshot_dir) {
+                if let Ok(dir) = crate::storage::fs::File::open(&snapshot_dir) {
                     let _ = dir.sync_all();
                 }
                 Ok(())
             })();
             if let Err(e) = ddl_result {
                 eprintln!("Warning: Failed to write DDL metadata: {}", e);
-                let _ = std::fs::remove_file(&ddl_tmp);
+                let _ = crate::storage::fs::remove_file(&ddl_tmp);
             }
 
             // Write per-batch manifest listing all tables in this snapshot.
@@ -6152,15 +6160,15 @@ impl MVCCEngine {
                     .join(",")
             );
             let manifest_result = (|| -> std::io::Result<()> {
-                let f = std::fs::File::create(&manifest_tmp)?;
+                let f = crate::storage::fs::File::create(&manifest_tmp)?;
                 std::io::Write::write_all(&mut &f, manifest_json.as_bytes())?;
                 f.sync_all()?;
-                std::fs::rename(&manifest_tmp, &manifest_path)?;
+                crate::storage::fs::rename(&manifest_tmp, &manifest_path)?;
                 Ok(())
             })();
             if let Err(e) = manifest_result {
                 eprintln!("Warning: Failed to write snapshot manifest: {}", e);
-                let _ = std::fs::remove_file(&manifest_tmp);
+                let _ = crate::storage::fs::remove_file(&manifest_tmp);
             }
         }
 
@@ -6187,48 +6195,50 @@ impl MVCCEngine {
         // Phase 6: Cleanup old ddl-*.bin files to match keep_snapshots limit.
         // Each snapshot writes a ddl-{timestamp}.bin; without cleanup these grow unbounded.
         {
-            let mut ddl_files: Vec<std::path::PathBuf> = std::fs::read_dir(&snapshot_dir)
-                .ok()
-                .map(|entries| {
-                    entries
-                        .filter_map(|e| e.ok())
-                        .map(|e| e.path())
-                        .filter(|p| {
-                            p.file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(|n| n.starts_with("ddl-") && n.ends_with(".bin"))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mut ddl_files: Vec<std::path::PathBuf> =
+                crate::storage::fs::read_dir(&snapshot_dir)
+                    .ok()
+                    .map(|entries| {
+                        entries
+                            .filter_map(|e| e.ok())
+                            .map(|e| e.path())
+                            .filter(|p| {
+                                p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.starts_with("ddl-") && n.ends_with(".bin"))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
             if ddl_files.len() > keep_snapshots {
                 ddl_files.sort();
                 for old_ddl in &ddl_files[..ddl_files.len() - keep_snapshots] {
-                    let _ = std::fs::remove_file(old_ddl);
+                    let _ = crate::storage::fs::remove_file(old_ddl);
                 }
             }
         }
 
         // Cleanup old manifest-*.json files to match keep_snapshots limit.
         {
-            let mut manifest_files: Vec<std::path::PathBuf> = std::fs::read_dir(&snapshot_dir)
-                .ok()
-                .map(|entries| {
-                    entries
-                        .filter_map(|e| e.ok())
-                        .map(|e| e.path())
-                        .filter(|p| {
-                            p.file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(|n| n.starts_with("manifest-") && n.ends_with(".json"))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mut manifest_files: Vec<std::path::PathBuf> =
+                crate::storage::fs::read_dir(&snapshot_dir)
+                    .ok()
+                    .map(|entries| {
+                        entries
+                            .filter_map(|e| e.ok())
+                            .map(|e| e.path())
+                            .filter(|p| {
+                                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                                    n.starts_with("manifest-") && n.ends_with(".json")
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
             if manifest_files.len() > keep_snapshots {
                 manifest_files.sort();
                 for old_m in &manifest_files[..manifest_files.len() - keep_snapshots] {
-                    let _ = std::fs::remove_file(old_m);
+                    let _ = crate::storage::fs::remove_file(old_m);
                 }
             }
         }
@@ -6345,7 +6355,7 @@ impl MVCCEngine {
         };
 
         let snapshot_dir = pm.path().join("snapshots");
-        if !snapshot_dir.exists() {
+        if !snapshot_dir.present() {
             return Err(Error::internal("No snapshots directory found"));
         }
 
@@ -6383,7 +6393,7 @@ impl MVCCEngine {
 
         // Find matching snapshot files per table
         let mut snapshot_files: Vec<(String, std::path::PathBuf)> = Vec::new();
-        let table_dirs = match std::fs::read_dir(&snapshot_dir) {
+        let table_dirs = match crate::storage::fs::read_dir(&snapshot_dir) {
             Ok(entries) => entries,
             Err(e) => {
                 self.registry.start_accepting_transactions();
@@ -6398,27 +6408,28 @@ impl MVCCEngine {
         // coherent table list from that snapshot batch. This prevents resurrecting
         // tables that were dropped between snapshots.
         let effective_tables: Option<Vec<String>> = if timestamp.is_none() {
-            let mut manifests: Vec<std::path::PathBuf> = std::fs::read_dir(&snapshot_dir)
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| {
-                    let p = e.path();
-                    if p.extension().and_then(|e| e.to_str()) == Some("json")
-                        && p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with("manifest-"))
-                    {
-                        Some(p)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+            let mut manifests: Vec<std::path::PathBuf> =
+                crate::storage::fs::read_dir(&snapshot_dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|e| {
+                        let p = e.path();
+                        if p.extension().and_then(|e| e.to_str()) == Some("json")
+                            && p.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.starts_with("manifest-"))
+                        {
+                            Some(p)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
             manifests.sort();
             if let Some(latest) = manifests.last() {
-                if let Ok(data) = std::fs::read_to_string(latest) {
+                if let Ok(data) = crate::storage::fs::read_to_string(latest) {
                     // manifest-*.json is {"timestamp":"...","tables":["t1","t2"]}
                     let parsed: serde_json::Value = serde_json::from_str(&data).unwrap_or_default();
                     let tables: Vec<String> = parsed
@@ -6499,7 +6510,7 @@ impl MVCCEngine {
             }
             // Also validate companion .vol if it exists (will be used by load_table_snapshot_as_volume)
             let vol_path = path.with_extension("vol");
-            if vol_path.exists()
+            if vol_path.present()
                 && let Err(e) = crate::storage::volume::io::read_volume_from_disk(&vol_path)
             {
                 self.registry.start_accepting_transactions();
@@ -6536,8 +6547,8 @@ impl MVCCEngine {
                 Some(ts) => snapshot_dir.join(format!("ddl-{}.bin", ts)),
                 None => snapshot_dir.join("ddl.bin"),
             };
-            if ddl_path.exists() {
-                std::fs::read(&ddl_path).ok()
+            if ddl_path.present() {
+                crate::storage::fs::read(&ddl_path).ok()
             } else if timestamp.is_some() {
                 // Timestamped restore with missing DDL: fail rather than silently
                 // using current indexes/views which may not match the snapshot data.
@@ -6615,12 +6626,12 @@ impl MVCCEngine {
 
         // Delete all volume directories on disk
         let vol_dir = pm.path().join("volumes");
-        if vol_dir.exists()
-            && let Ok(entries) = std::fs::read_dir(&vol_dir)
+        if vol_dir.present()
+            && let Ok(entries) = crate::storage::fs::read_dir(&vol_dir)
         {
             for entry in entries.flatten() {
                 if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                    let _ = std::fs::remove_dir_all(entry.path());
+                    let _ = crate::storage::fs::remove_dir_all(entry.path());
                 }
             }
         }
@@ -6649,11 +6660,11 @@ impl MVCCEngine {
         let mut total_rows = 0u64;
 
         for (table_name, snapshot_path) in &snapshot_files {
-            let file_size = std::fs::metadata(snapshot_path)
+            let file_size = crate::storage::fs::metadata(snapshot_path)
                 .map(|m| m.len())
                 .unwrap_or(0);
             let vol_path = snapshot_path.with_extension("vol");
-            let use_volume = vol_path.exists() || file_size > 16 * 1024 * 1024;
+            let use_volume = vol_path.present() || file_size > 16 * 1024 * 1024;
 
             let load_result = if use_volume {
                 self.load_table_snapshot_as_volume(table_name, snapshot_path)
@@ -8061,7 +8072,7 @@ impl MVCCEngine {
                     .filter(|(_, vol)| !vol.retire_file())
                     .map(|(id, _)| format!("vol_{:016x}.vol", id))
                     .collect();
-                if let Ok(entries) = std::fs::read_dir(&vol_table_dir) {
+                if let Ok(entries) = crate::storage::fs::read_dir(&vol_table_dir) {
                     for entry in entries.flatten() {
                         let path = entry.path();
                         if let Some(fname) = path.file_name().and_then(|n| n.to_str())
@@ -8329,7 +8340,7 @@ impl MVCCEngine {
                 ) {
                     Ok(side) => new_sides.push(side),
                     Err(error) => {
-                        let _ = std::fs::remove_file(&compacted_path);
+                        let _ = crate::storage::fs::remove_file(&compacted_path);
                         prepare_error = Some(error.into());
                         break 'prepare;
                     }
@@ -8361,7 +8372,7 @@ impl MVCCEngine {
                 for (vid, _, _) in &new_volumes {
                     let fname = format!("vol_{:016x}.vol", vid);
                     let path = vol_table_dir.join(fname);
-                    let _ = std::fs::remove_file(&path);
+                    let _ = crate::storage::fs::remove_file(&path);
                     crate::storage::volume::secondary::retire_side_of(&path);
                 }
                 if let Some(error) = prepare_error {
@@ -8400,7 +8411,7 @@ impl MVCCEngine {
                     let vol_table_dir = vol_dir.join(table_name);
                     for (vid, _, _) in &volumes {
                         let path = vol_table_dir.join(format!("vol_{:016x}.vol", vid));
-                        let _ = std::fs::remove_file(&path);
+                        let _ = crate::storage::fs::remove_file(&path);
                         crate::storage::volume::secondary::retire_side_of(&path);
                     }
                     for side in stale_sides {
@@ -8488,12 +8499,12 @@ impl MVCCEngine {
                 .filter(|(_, vol)| !vol.retire_file())
                 .map(|(id, _)| format!("vol_{:016x}.vol", id))
                 .collect();
-            if let Ok(entries) = std::fs::read_dir(&vol_table_dir) {
+            if let Ok(entries) = crate::storage::fs::read_dir(&vol_table_dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     let ext = path.extension().and_then(|e| e.to_str());
                     if ext == Some("dv") {
-                        let _ = std::fs::remove_file(&path);
+                        let _ = crate::storage::fs::remove_file(&path);
                     } else if ext == Some("vol")
                         && let Some(fname) = path.file_name().and_then(|n| n.to_str())
                         && old_filenames.contains(fname)
@@ -8776,7 +8787,7 @@ impl MVCCEngine {
                     Err(error) => {
                         drop(sealed_sides);
                         for (_, path, _) in &sealed_volumes {
-                            let _ = std::fs::remove_file(path);
+                            let _ = crate::storage::fs::remove_file(path);
                             crate::storage::volume::secondary::retire_side_of(path);
                         }
                         return Err(error.into());
@@ -8806,7 +8817,7 @@ impl MVCCEngine {
                 }
                 drop(sealed_files);
                 for (_, path, _) in &sealed_volumes {
-                    let _ = std::fs::remove_file(path);
+                    let _ = crate::storage::fs::remove_file(path);
                     crate::storage::volume::secondary::retire_side_of(path);
                 }
                 #[cfg(feature = "test-failpoints")]
@@ -8938,7 +8949,7 @@ impl MVCCEngine {
                 }) else {
                     drop(entries);
                     for (_, path, _) in &sealed_volumes {
-                        let _ = std::fs::remove_file(path);
+                        let _ = crate::storage::fs::remove_file(path);
                         crate::storage::volume::secondary::retire_side_of(path);
                     }
                     drop(ddl);
@@ -9416,7 +9427,7 @@ impl Engine for MVCCEngine {
             let _ = crate::storage::volume::io::delete_all_volumes(&vol_dir, &table_lower);
             let snapshot_dir = pm.path().join("snapshots");
             let ts_path = snapshot_dir.join(&table_lower).join("tombstones.dat");
-            let _ = std::fs::remove_file(ts_path);
+            let _ = crate::storage::fs::remove_file(ts_path);
         }
 
         Ok(())
@@ -10842,7 +10853,7 @@ impl TransactionEngineOperations for EngineOperations {
             .as_ref()
             .filter(|pm| pm.is_enabled())
             .map(|pm| pm.path().join("volumes").join(&old_name_lower))
-            .is_some_and(|old_dir| old_dir.exists());
+            .is_some_and(|old_dir| old_dir.present());
         if !files_to_move && let Some(mgr) = self.segment_managers.read().get(&new_name_lower) {
             mgr.rename(new_name_lower.as_str());
         }
@@ -10853,13 +10864,13 @@ impl TransactionEngineOperations for EngineOperations {
             let vol_dir = pm.path().join("volumes");
             let old_dir = vol_dir.join(&old_name_lower);
             let new_dir = vol_dir.join(&new_name_lower);
-            if old_dir.exists() {
+            if old_dir.present() {
                 // The directory moves and every holder of a file in it
                 // moves with it, under the manager's reload lock, the
                 // name changing only once the move succeeded
                 let move_dir = || {
                     crate::storage::volume::writer::VolumeFile::relocate(&old_dir, &new_dir, || {
-                        std::fs::rename(&old_dir, &new_dir)
+                        crate::storage::fs::rename(&old_dir, &new_dir)
                     })
                 };
                 #[cfg(any(test, feature = "test-failpoints"))]
@@ -10917,9 +10928,9 @@ impl TransactionEngineOperations for EngineOperations {
             let old_ts = snap_dir.join(&old_name_lower).join("tombstones.dat");
             let new_ts_dir = snap_dir.join(&new_name_lower);
             let new_ts = new_ts_dir.join("tombstones.dat");
-            if old_ts.exists() {
-                let _ = std::fs::create_dir_all(&new_ts_dir);
-                let _ = std::fs::rename(&old_ts, &new_ts);
+            if old_ts.present() {
+                let _ = crate::storage::fs::create_dir_all(&new_ts_dir);
+                let _ = crate::storage::fs::rename(&old_ts, &new_ts);
             }
         }
 
@@ -12620,7 +12631,7 @@ mod tests {
         // Verify manifest was persisted with checkpoint_lsn
         let manifest_path = vol_dir.join("items").join("manifest.bin");
         assert!(
-            manifest_path.exists(),
+            manifest_path.present(),
             "expected manifest.bin after checkpoint cycle"
         );
 

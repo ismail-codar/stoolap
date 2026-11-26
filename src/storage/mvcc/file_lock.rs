@@ -20,7 +20,7 @@
 //! - `LockFileEx()` on Windows
 //!
 
-use std::fs::{self, File, OpenOptions};
+use crate::storage::fs::{self, File, OpenOptions};
 #[cfg(not(target_os = "wasi"))]
 use std::io::Write;
 use std::path::Path;
@@ -80,7 +80,10 @@ impl FileLock {
 
         // Try to acquire an exclusive lock (platform-specific).
         // This must happen BEFORE any file content modification.
-        acquire_lock(&file)?;
+        // A mounted backend holds its files for one opener itself
+        if let Some(native) = file.as_native() {
+            acquire_lock(native)?;
+        }
 
         // Now that we hold the lock, clear and rewrite with our PID.
         // std::process::id() is not supported on WASI, so skip on that target.
@@ -113,7 +116,7 @@ impl Drop for FileLock {
 // ============================================================================
 
 #[cfg(unix)]
-fn acquire_lock(file: &File) -> Result<()> {
+fn acquire_lock(file: &fs::NativeFile) -> Result<()> {
     use std::os::unix::io::AsRawFd;
 
     let fd = file.as_raw_fd();
@@ -142,7 +145,7 @@ fn acquire_lock(file: &File) -> Result<()> {
 // ============================================================================
 
 #[cfg(windows)]
-fn acquire_lock(file: &File) -> Result<()> {
+fn acquire_lock(file: &fs::NativeFile) -> Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -188,7 +191,7 @@ fn acquire_lock(file: &File) -> Result<()> {
 // ============================================================================
 
 #[cfg(not(any(unix, windows)))]
-fn acquire_lock(_file: &File) -> Result<()> {
+fn acquire_lock(_file: &fs::NativeFile) -> Result<()> {
     // On unsupported platforms, we can't guarantee exclusive access
     // Log a warning but allow operation to continue
     eprintln!("Warning: File locking not supported on this platform");
