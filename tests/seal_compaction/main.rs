@@ -51,3 +51,4 @@ mod volume_integration_test;
 mod volume_metadata_test;
 mod volume_row_order_test;
 mod volume_schema_test;
+mod volume_size_budget_test;

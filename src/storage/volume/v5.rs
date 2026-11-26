@@ -493,6 +493,136 @@ impl Opened {
     }
 }
 
+/// How many bytes one section of a volume file takes
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SectionSize {
+    /// The section's kind, as the section table names it
+    pub kind: u32,
+    /// Bytes in the file
+    pub stored: u64,
+    /// Bytes once decoded
+    pub decoded: u64,
+    /// The codec the section is stored in
+    pub codec: u8,
+}
+
+/// How many bytes one column's blocks take, over every row group
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColumnSize {
+    /// Bytes in the file
+    pub stored: u64,
+    /// Bytes once decoded
+    pub decoded: u64,
+    /// How many blocks the column has
+    pub blocks: u32,
+    /// How many of them are stored raw
+    pub raw_blocks: u32,
+}
+
+/// Where the bytes of a volume file go: its sections and, by column, its
+/// blocks
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SizeReport {
+    /// The whole file
+    pub file_len: u64,
+    /// The rows the volume holds
+    pub rows: u64,
+    /// Every section in the order the section table lists them
+    pub sections: Vec<SectionSize>,
+    /// Every column in schema order
+    pub columns: Vec<ColumnSize>,
+}
+
+impl SizeReport {
+    /// The bytes the file stores for the sections of `kind`
+    pub fn section_stored(&self, kind: u32) -> u64 {
+        self.sections
+            .iter()
+            .filter(|s| s.kind == kind)
+            .map(|s| s.stored)
+            .sum()
+    }
+
+    /// The bytes the file stores for every column block
+    pub fn blocks_stored(&self) -> u64 {
+        self.columns.iter().map(|c| c.stored).sum()
+    }
+}
+
+/// Sizes the sections and the blocks of the file `read_at` reads by
+/// position, `len` bytes long, from its tables; no block is read
+pub(crate) fn size_report(
+    len: u64,
+    read_at: &dyn Fn(&mut [u8], u64) -> io::Result<()>,
+) -> io::Result<SizeReport> {
+    let sections = section_sizes(len, read_at)?;
+    // Every kind the file lists is asked for, so a required section this
+    // function does not interpret is no reason to refuse the file
+    let kinds: Vec<u32> = sections.iter().map(|s| s.kind).collect();
+    let opened = open(len, &kinds, &[], read_at)?;
+    let cols = opened.root.cols as usize;
+    let mut columns = vec![ColumnSize::default(); cols];
+    for e in opened.blocks.chunks_exact(opened.block_entry) {
+        let col = u32_at(e, 24) as usize;
+        let Some(column) = columns.get_mut(col) else {
+            return Err(invalid("block table names a column out of range"));
+        };
+        column.stored += u64_at(e, 8);
+        column.decoded += u64_at(e, 16);
+        column.blocks += 1;
+        column.raw_blocks += u32::from(e[32] == CODEC_RAW);
+    }
+    Ok(SizeReport {
+        file_len: len,
+        rows: opened.root.rows,
+        sections,
+        columns,
+    })
+}
+
+/// The section table's entries of a file an open accepts
+fn section_sizes(
+    len: u64,
+    read_at: &dyn Fn(&mut [u8], u64) -> io::Result<()>,
+) -> io::Result<Vec<SectionSize>> {
+    if len < HEADER_LEN + FOOTER_LEN {
+        return Err(invalid("file too small"));
+    }
+    let mut footer = [0u8; FOOTER_LEN as usize];
+    read_at(&mut footer, len - FOOTER_LEN)?;
+    if footer[28..32] != V5_MAGIC || checksum(&footer[0..24]) != u32_at(&footer, 24) {
+        return Err(invalid("bad footer"));
+    }
+    let tail_end = len - FOOTER_LEN;
+    let (table_at, table_len) = (u64_at(&footer, 0), u64_at(&footer, 8));
+    if table_at < HEADER_LEN || table_at.checked_add(table_len).is_none_or(|e| e > tail_end) {
+        return Err(invalid("section table outside the file"));
+    }
+    let mut table = vec![0u8; bounded(table_len, tail_end, "section table")?];
+    read_at(&mut table, table_at)?;
+    if checksum(&table) != u32_at(&footer, 16) || table.len() < 8 {
+        return Err(invalid("section table CRC mismatch"));
+    }
+    let (count, entry) = (u32_at(&table, 0) as usize, u32_at(&table, 4) as usize);
+    if entry < SECTION_ENTRY
+        || count
+            .checked_mul(entry)
+            .and_then(|n| n.checked_add(8))
+            .is_none_or(|n| n != table.len())
+    {
+        return Err(invalid("section table size"));
+    }
+    Ok(table[8..]
+        .chunks_exact(entry)
+        .map(|e| SectionSize {
+            kind: u32_at(e, 0),
+            stored: u64_at(e, 16),
+            decoded: u64_at(e, 24),
+            codec: e[32],
+        })
+        .collect())
+}
+
 /// A random nonce for a new volume file
 pub(crate) fn new_nonce() -> u64 {
     rand::random::<u64>()

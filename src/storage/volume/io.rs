@@ -702,6 +702,43 @@ pub fn read_volume_from_handle(
     Ok(volume)
 }
 
+pub use super::v5::{ColumnSize, SectionSize, SizeReport};
+
+/// The section kinds a size report names, as the section table lists them
+pub mod section_kind {
+    /// The volume's shape and identity
+    pub const ROOT: u32 = 1;
+    /// The block table
+    pub const BLOCKS: u32 = 2;
+    /// The column directory
+    pub const COLUMNS: u32 = super::super::format::V5_COLUMNS;
+    /// The row groups
+    pub const GROUPS: u32 = super::super::format::V5_GROUPS;
+    /// The text dictionaries
+    pub const DICTIONARY: u32 = super::super::format::V5_DICT;
+    /// The row ids
+    pub const ROW_IDS: u32 = super::super::format::V5_ROW_IDS;
+    /// The zone maps
+    pub const ZONES: u32 = super::super::format::V5_ZONES;
+    /// The bloom filters
+    pub const BLOOMS: u32 = super::super::format::V5_BLOOMS;
+    /// The precomputed aggregates
+    pub const STATS: u32 = super::super::format::V5_STATS;
+    /// The row id locator
+    pub const LOCATOR: u32 = super::super::format::V5_LOCATOR;
+}
+
+/// Sizes the sections and, by column, the blocks of the V5 volume file at
+/// `path`, through a descriptor of its own; no block is read and nothing
+/// goes through or into a cache
+pub fn volume_size_report(path: &Path) -> std::io::Result<SizeReport> {
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    super::v5::size_report(len, &|buf, at| {
+        super::writer::read_exact_at(&file, buf, at)
+    })
+}
+
 /// What `verify_volume_file` found in a volume file
 #[derive(Debug, PartialEq, Eq)]
 pub enum VolumeCheck {
