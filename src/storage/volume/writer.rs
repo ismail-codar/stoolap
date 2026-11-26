@@ -2125,6 +2125,8 @@ impl Default for VolumeBlooms {
 
 #[derive(Clone)]
 enum BloomSlot {
+    /// The file holds no filter for the column: every probe passes
+    Absent,
     Resident(super::column::ColumnBloomFilter),
     InFile {
         place: BloomPlace,
@@ -2186,7 +2188,7 @@ impl VolumeBlooms {
                     #[cfg(test)]
                     reads: Arc::default(),
                 },
-                None => BloomSlot::Resident(super::column::ColumnBloomFilter::accept_all()),
+                None => BloomSlot::Absent,
             })
             .collect();
         Self::of(columns)
@@ -2199,6 +2201,7 @@ impl VolumeBlooms {
             .columns
             .iter()
             .map(|slot| match slot {
+                BloomSlot::Absent => BloomSlot::Absent,
                 BloomSlot::Resident(filter) => BloomSlot::Resident(filter.clone()),
                 BloomSlot::InFile {
                     place,
@@ -2250,6 +2253,7 @@ impl VolumeBlooms {
             return Ok(None);
         };
         let (place, file, loaded, loading) = match slot {
+            BloomSlot::Absent => return Ok(None),
             BloomSlot::Resident(filter) => return Ok(Some(filter)),
             BloomSlot::InFile {
                 place,
@@ -2319,6 +2323,7 @@ impl VolumeBlooms {
         self.columns
             .iter()
             .map(|slot| match slot {
+                BloomSlot::Absent => 0,
                 BloomSlot::Resident(filter) => filter.memory_size(),
                 BloomSlot::InFile { loaded, .. } => {
                     loaded.get().map_or(0, |filter| filter.memory_size())

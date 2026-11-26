@@ -20,8 +20,8 @@
 
 use std::path::Path;
 
+use stoolap::storage::volume::io::{section_kind, volume_size_report, SizeReport};
 use stoolap::Database;
-use stoolap::storage::volume::io::{SizeReport, section_kind, volume_size_report};
 
 const ROWS: u64 = 200_000;
 
@@ -80,15 +80,17 @@ fn a_sealed_table_stays_within_its_size_budget_by_part() {
     let dictionary = section(&reports, section_kind::DICTIONARY);
     let blocks: u64 = reports.iter().map(|r| r.blocks_stored()).sum();
     let files: u64 = reports.iter().map(|r| r.file_len).sum();
-    let found =
-        format!("blooms {blooms}, dictionary {dictionary}, blocks {blocks}, files {files}");
+    let found = format!("blooms {blooms}, dictionary {dictionary}, blocks {blocks}, files {files}");
 
     assert!(blooms <= BLOOM_BUDGET, "{found}");
     assert!(dictionary <= DICTIONARY_BUDGET, "{found}");
     assert!(blocks <= BLOCK_BUDGET, "{found}");
     // The parts account for the files: what is left is the tables, the
     // zone maps, the row ids and the statistics
-    assert!(files - blooms - dictionary - blocks <= REST_BUDGET, "{found}");
+    assert!(
+        files - blooms - dictionary - blocks <= REST_BUDGET,
+        "{found}"
+    );
 }
 
 #[test]
@@ -99,7 +101,7 @@ fn the_same_rows_seal_to_the_same_sizes() {
 }
 
 /// The budgets, in bytes, a little above what the table takes today
-const BLOOM_BUDGET: u64 = 1_760_000;
+const BLOOM_BUDGET: u64 = 36_000;
 const DICTIONARY_BUDGET: u64 = 126_000;
 const BLOCK_BUDGET: u64 = 1_290_000;
 const REST_BUDGET: u64 = 8_000;

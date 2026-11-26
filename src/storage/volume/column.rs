@@ -882,13 +882,59 @@ impl ColumnBloomFilter {
 
     /// Create a bloom filter sized for the expected number of elements.
     /// Uses ~10 bits per element with 3 hash functions (~1.7% false positive rate).
+    ///
+    /// The bit count is a whole number of words, rounded up by at most an
+    /// eighth to a multiple of a power of two, so `shrunk` can halve the
+    /// filter down to a few words.
     pub fn new(expected_elements: usize) -> Self {
-        let num_bits = (expected_elements * 10).max(64);
-        let num_words = num_bits.div_ceil(64);
+        let words = (expected_elements * 10).max(64).div_ceil(64);
+        let step = match words.checked_ilog2() {
+            Some(log) if log > 3 => 1usize << (log - 3),
+            _ => 1,
+        };
+        let num_words = words.next_multiple_of(step);
         Self {
             bits: vec![0u64; num_words],
-            num_bits,
+            num_bits: num_words * 64,
         }
+    }
+
+    /// The bit a hash's probe `i` asks. Computed in 64 bits whatever the
+    /// target's word size: a filter written on one target is read on any
+    #[inline]
+    fn probe_bit(&self, h: u64, i: u64) -> usize {
+        (h.wrapping_add(i.wrapping_mul(h >> 32)) % self.num_bits as u64) as usize
+    }
+
+    /// This filter halved for as long as it keeps about ten bits for each
+    /// distinct value added, estimated from the bits set; None when it is
+    /// already that small. A halved filter answers "might contain" for
+    /// every value the whole one did: a probe's bit modulo half the size
+    /// is the bit both halves, ORed together, keep
+    pub fn shrunk(&self) -> Option<Self> {
+        let ones: u64 = self.bits.iter().map(|w| u64::from(w.count_ones())).sum();
+        let bits = self.num_bits as u64;
+        if ones >= bits || self.num_bits != self.bits.len() * 64 {
+            return None;
+        }
+        // Three probes a value: ones = bits * (1 - e^(-3 * distinct / bits))
+        let distinct = -(bits as f64 / 3.0) * (1.0 - ones as f64 / bits as f64).ln();
+        let target = ((distinct * 10.0).ceil() as usize).max(64);
+        let mut words = self.bits.len();
+        while words % 2 == 0 && words * 32 >= target {
+            words /= 2;
+        }
+        if words == self.bits.len() {
+            return None;
+        }
+        let mut folded = vec![0u64; words];
+        for (i, word) in self.bits.iter().enumerate() {
+            folded[i % words] |= word;
+        }
+        Some(Self {
+            bits: folded,
+            num_bits: words * 64,
+        })
     }
 
     /// Add raw bytes with a type tag to the bloom filter (avoids Value allocation).
@@ -939,10 +985,8 @@ impl ColumnBloomFilter {
     }
 
     fn insert_hash(&mut self, h: u64) {
-        let h1 = h as usize;
-        let h2 = (h >> 32) as usize;
-        for i in 0..3usize {
-            let bit = (h1.wrapping_add(i.wrapping_mul(h2))) % self.num_bits;
+        for i in 0..3u64 {
+            let bit = self.probe_bit(h, i);
             self.bits[bit / 64] |= 1u64 << (bit % 64);
         }
     }
@@ -959,10 +1003,8 @@ impl ColumnBloomFilter {
     /// multiple volumes to avoid redundant hashing of the same value.
     #[inline]
     pub fn might_contain_hash(&self, h: u64) -> bool {
-        let h1 = h as usize;
-        let h2 = (h >> 32) as usize;
-        for i in 0..3usize {
-            let bit = (h1.wrapping_add(i.wrapping_mul(h2))) % self.num_bits;
+        for i in 0..3u64 {
+            let bit = self.probe_bit(h, i);
             if self.bits[bit / 64] & (1u64 << (bit % 64)) == 0 {
                 return false;
             }
@@ -994,11 +1036,6 @@ impl ColumnBloomFilter {
     /// The bitset's words
     pub fn bits(&self) -> &[u64] {
         &self.bits
-    }
-
-    /// A filter that rejects nothing, for a column the file has none for
-    pub fn accept_all() -> Self {
-        Self::from_parts(64, &[0xFF; 8])
     }
 
     /// Reconstruct a bloom filter from serialized parts.
@@ -1427,5 +1464,70 @@ mod tests {
         assert!(zm.may_contain_lte(&nan, true));
         assert!(!zm.may_contain_lte(&Value::Float(0.5), true));
         assert!(!zm.may_contain_eq(&Value::Float(5.0), true));
+    }
+
+    /// The bits a hash asks of a filter of `num_bits`, as a 64-bit target
+    /// has always computed them
+    fn bits_in_64(h: u64, num_bits: u64) -> [u64; 3] {
+        [0u64, 1, 2].map(|i| h.wrapping_add(i.wrapping_mul(h >> 32)) % num_bits)
+    }
+
+    #[test]
+    fn a_filter_sets_the_bits_a_64_bit_target_computes() {
+        let mut filter = ColumnBloomFilter::new(1_000);
+        let value = Value::Integer(123_456_789);
+        let h = ColumnBloomFilter::hash_value_static(&value);
+        filter.add_i64(123_456_789);
+        let bits = bits_in_64(h, filter.num_bits() as u64);
+        for bit in bits {
+            assert_ne!(filter.bits()[(bit / 64) as usize] & (1 << (bit % 64)), 0);
+        }
+        assert_eq!(
+            filter.bits().iter().map(|w| w.count_ones()).sum::<u32>() as usize,
+            bits.iter().collect::<std::collections::BTreeSet<_>>().len()
+        );
+        // A target with 32-bit words that truncated the hash would ask
+        // other bits and miss the value
+        let truncated = [0u32, 1, 2].map(|i| {
+            u64::from((h as u32).wrapping_add(i.wrapping_mul((h >> 32) as u32)))
+                % filter.num_bits() as u64
+        });
+        assert_ne!(truncated, bits);
+    }
+
+    #[test]
+    fn a_shrunk_filter_keeps_every_value_and_rejects_most_others() {
+        // 200,000 rows of 3,000 distinct values
+        let mut filter = ColumnBloomFilter::new(200_000);
+        for row in 0..200_000i64 {
+            filter.add_i64((row % 3_000) * 1_000_003);
+        }
+        let shrunk = filter.shrunk().expect("a sparse filter shrinks");
+        assert!(
+            shrunk.memory_size() * 30 < filter.memory_size(),
+            "{} of {}",
+            shrunk.memory_size(),
+            filter.memory_size()
+        );
+        assert!(shrunk.num_bits() >= 3_000 * 10);
+        for v in 0..3_000i64 {
+            assert!(shrunk.might_contain(&Value::Integer(v * 1_000_003)));
+        }
+        let false_positives = (0..100_000i64)
+            .filter(|v| shrunk.might_contain(&Value::Integer(v * 1_000_003 + 1)))
+            .count();
+        assert!(false_positives < 3_000, "{false_positives} of 100000");
+    }
+
+    #[test]
+    fn a_filter_with_a_value_a_row_does_not_shrink() {
+        let mut filter = ColumnBloomFilter::new(50_000);
+        for v in 0..50_000i64 {
+            filter.add_i64(v * 7_919);
+        }
+        assert!(filter.shrunk().is_none());
+        // Nor does one read from a file whose bits are not whole words
+        let odd = ColumnBloomFilter::from_parts(1_000, &[0u8; 128]);
+        assert!(odd.shrunk().is_none());
     }
 }

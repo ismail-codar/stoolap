@@ -614,14 +614,16 @@ fn test_verify_reads_every_column_s_bloom_filter() {
     let (dsn, volumes) = sealed(dir.path(), "verify_bloom");
     let db = Database::open(&dsn).unwrap();
     let mut bytes = std::fs::read(&volumes[0]).unwrap();
-    let at = bloom_words_at(&bytes, 2);
+    // v is the column with a filter: id and w are dense integers, which a
+    // volume keeps none for
+    let at = bloom_words_at(&bytes, 1);
     bytes[at] ^= 0xFF;
     std::fs::write(&volumes[0], &bytes).unwrap();
     let (status, detail) = verified(&db, "t");
     assert_eq!(status, "damaged");
     let detail = detail.unwrap();
     assert!(
-        detail.contains("bloom filter CRC mismatch at column 2 (w)"),
+        detail.contains("bloom filter CRC mismatch at column 1 (v)"),
         "{detail}"
     );
 }

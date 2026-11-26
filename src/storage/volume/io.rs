@@ -734,9 +734,7 @@ pub mod section_kind {
 pub fn volume_size_report(path: &Path) -> std::io::Result<SizeReport> {
     let file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
-    super::v5::size_report(len, &|buf, at| {
-        super::writer::read_exact_at(&file, buf, at)
-    })
+    super::v5::size_report(len, &|buf, at| super::writer::read_exact_at(&file, buf, at))
 }
 
 /// What `verify_volume_file` found in a volume file
@@ -1292,15 +1290,16 @@ mod tests {
         let path = write_volume_to_disk(dir.path(), "t", 1, &vol).unwrap();
         let read = read_volume_from_disk(&path).unwrap();
         let blooms = &read.blooms;
-        assert_eq!(blooms.memory_size(), 0, "bloom words read at open");
+        let unread = blooms.memory_size();
+        assert_eq!(unread, 0, "bloom words read at open");
         let store = read.columns.compressed_store().unwrap();
         let at_open = store.memory_size();
 
-        let h = super::super::column::ColumnBloomFilter::hash_value_static(&Value::Integer(4));
-        assert!(blooms.might_contain_hash(0, h).unwrap());
-        let written = vol.blooms.filter(0).unwrap().unwrap();
-        assert_eq!(blooms.memory_size(), written.memory_size());
-        assert_eq!(blooms.filter(0).unwrap().unwrap().bits(), written.bits());
+        let h = super::super::column::ColumnBloomFilter::hash_value_static(&Value::Float(4.0));
+        assert!(blooms.might_contain_hash(2, h).unwrap());
+        let written = vol.blooms.filter(2).unwrap().unwrap();
+        assert_eq!(blooms.memory_size(), unread + written.memory_size());
+        assert_eq!(blooms.filter(2).unwrap().unwrap().bits(), written.bits());
 
         let entries = store.get_column_dictionary(1).unwrap();
         let want = vol.columns.get_column_dictionary(1).unwrap().unwrap();
@@ -1314,17 +1313,17 @@ mod tests {
         let path = write_volume_to_disk(dir.path(), "t", 1, &mixed_volume(200_000)).unwrap();
         let read = read_volume_from_disk(&path).unwrap();
         let blooms = &read.blooms;
-        let h = super::super::column::ColumnBloomFilter::hash_value_static(&Value::Integer(4));
+        let h = super::super::column::ColumnBloomFilter::hash_value_static(&Value::Float(4.0));
         let start = std::sync::Barrier::new(8);
         std::thread::scope(|s| {
             for _ in 0..8 {
                 s.spawn(|| {
                     start.wait();
-                    assert!(blooms.might_contain_hash(0, h).unwrap());
+                    assert!(blooms.might_contain_hash(2, h).unwrap());
                 });
             }
         });
-        assert_eq!(blooms.file_reads(0), 1);
+        assert_eq!(blooms.file_reads(2), 1);
     }
 
     #[test]

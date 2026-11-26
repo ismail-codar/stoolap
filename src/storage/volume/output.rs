@@ -1025,7 +1025,7 @@ mod tests {
 
     /// CRC32 of the metadata the serializer writes for this fixture, its
     /// filters those of the file written; the bytes must not change
-    const METADATA_CRC: u32 = 0x125c_4fd0;
+    const METADATA_CRC: u32 = 0x3d0f_67f8;
 
     #[test]
     fn the_metadata_buffer_is_counted_exactly_and_the_bytes_are_unchanged() {
@@ -1089,8 +1089,11 @@ mod tests {
         let (_, volume, _path, _dir) = written(&schema, 500, 64);
         let blooms = &volume.blooms;
         let held = blooms.memory_size();
-        assert!(held <= 16, "{held} bytes of filters held after the write");
-        for (col, value) in [(0, Value::Integer(7)), (5, row(7).get(5).unwrap().clone())] {
+        assert_eq!(held, 0, "filters held after the write");
+        for (col, value) in [
+            (3, row(7).get(3).unwrap().clone()),
+            (5, row(7).get(5).unwrap().clone()),
+        ] {
             let filter = blooms.filter(col).unwrap().unwrap();
             assert!(filter.might_contain(&value), "column {col}: {value:?}");
             assert_eq!(blooms.file_reads(col), 1, "column {col}");

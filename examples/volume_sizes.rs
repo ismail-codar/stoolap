@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use stoolap::storage::volume::io::{ColumnSize, section_kind, volume_size_report};
+use stoolap::storage::volume::io::{section_kind, volume_size_report, ColumnSize};
 
 const MB: f64 = 1024.0 * 1024.0;
 

@@ -1312,6 +1312,11 @@ fn write_volume_metadata_parts<W: Write>(
     buf.write_all(&(blooms.len() as u32).to_le_bytes())?;
     for i in 0..blooms.len() {
         let Some(bf) = blooms.filter(i)? else {
+            // This layout has a filter for every column: one word that
+            // rejects nothing stands for a column without one
+            buf.write_all(&64u64.to_le_bytes())?;
+            buf.write_all(&8u32.to_le_bytes())?;
+            buf.write_all(&u64::MAX.to_le_bytes())?;
             continue;
         };
         buf.write_all(&(bf.num_bits() as u64).to_le_bytes())?;
@@ -1683,6 +1688,19 @@ fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
+/// Whether an integer column's non-null values take up at least half of
+/// the range its zone map bounds
+fn dense_integers(zone: Option<&ZoneMap>) -> bool {
+    let Some(zone) = zone else { return false };
+    match (&zone.min, &zone.max) {
+        (Value::Integer(min), Value::Integer(max)) if max >= min => {
+            let values = u128::from(zone.row_count.saturating_sub(zone.null_count));
+            (*max as i128 - *min as i128) as u128 <= values * 2
+        }
+        _ => false,
+    }
+}
+
 /// The metadata of a volume as V5 sections, from the same parts the V4
 /// metadata is written from
 pub(crate) fn v5_metadata_sections(
@@ -1806,12 +1824,38 @@ pub(crate) fn v5_metadata_sections(
     }
     sections.push(section(V5_ZONES, true, 1, true, zones));
 
-    // A bytes column's values all hash alike, so its filter rejects
-    // nothing and is not written
-    let filters: Vec<Option<&super::column::ColumnBloomFilter>> = (0..col_count)
-        .map(|i| match kinds[i].0 {
-            COL_BYTES => Ok(None),
-            _ => blooms.filter(i),
+    // Each column's filter as the file keeps it: none where it would
+    // reject nothing the zone map does not, and otherwise sized for the
+    // column's distinct values, not for its rows
+    let mut dict_col = 0usize;
+    let filters: Vec<Option<Cow<'_, super::column::ColumnBloomFilter>>> = (0..col_count)
+        .map(|i| {
+            let type_tag = kinds[i].0;
+            let dictionary = (type_tag == COL_DICTIONARY).then(|| {
+                dict_col += 1;
+                dictionaries.get(dict_col - 1).copied().unwrap_or(&[])
+            });
+            match type_tag {
+                // A bytes column's values all hash alike, and a boolean
+                // column holds two
+                COL_BYTES | COL_BOOLEAN => Ok(None),
+                // A text column's distinct values are its dictionary
+                COL_DICTIONARY => {
+                    let dictionary = dictionary.unwrap_or(&[]);
+                    let mut filter = super::column::ColumnBloomFilter::new(dictionary.len());
+                    for text in dictionary {
+                        filter.add_str(text.as_str());
+                    }
+                    Ok(Some(Cow::Owned(filter)))
+                }
+                // Integers that fill their range leave the filter little
+                // to reject between the zone map's bounds
+                COL_INT64 if dense_integers(meta.zone_maps.get(i)) => Ok(None),
+                _ => Ok(blooms.filter(i)?.map(|filter| match filter.shrunk() {
+                    Some(shrunk) => Cow::Owned(shrunk),
+                    None => Cow::Borrowed(filter),
+                })),
+            }
         })
         .collect::<io::Result<_>>()?;
     let head = V5_BLOOM_HEAD + col_count * V5_BLOOM_ENTRY;
