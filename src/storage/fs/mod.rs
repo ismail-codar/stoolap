@@ -27,6 +27,8 @@
 #[cfg(any(test, feature = "test-failpoints"))]
 pub mod memory;
 mod native;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub mod opfs;
 pub mod slots;
 
 use std::ffi::OsString;
@@ -58,6 +60,7 @@ pub trait Backend: Send + Sync {
 
 /// One open file of a [`Backend`]. Reads and writes are by position; the
 /// cursor of a [`File`] lives in the `File`
+#[allow(clippy::len_without_is_empty)] // a length read can fail; emptiness is len() == 0
 pub trait BackendFile: Send + Sync {
     /// Reads at `offset` into `buf`; fewer bytes than asked only at the end
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>;

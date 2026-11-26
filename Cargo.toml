@@ -106,7 +106,15 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 # WASM dependencies
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
-web-sys = { version = "0.3", features = ["console", "Performance", "Window"] }
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "console", "Performance", "Window",
+    # The origin private file system a browser database lives in
+    "DomException", "StorageManager", "FileSystemDirectoryHandle", "FileSystemFileHandle",
+    "FileSystemGetDirectoryOptions", "FileSystemGetFileOptions", "FileSystemReadWriteOptions",
+    "FileSystemSyncAccessHandle",
+] }
 getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 web-time = "1.1"
 
