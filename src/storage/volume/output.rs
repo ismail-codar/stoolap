@@ -57,42 +57,85 @@ fn io_error(what: &str, error: std::io::Error) -> Error {
     Error::internal(format!("{what}: {error}"))
 }
 
-/// Encodes one column's cells into `block`, LZ4-compressed when `compress`
-/// and that shrinks it; returns the encoded length
-fn encode_block(cells: &TypedCells<'_>, compress: bool, block: &mut Vec<u8>) -> Result<usize> {
-    let encoded = serialize_typed_block(cells);
+/// How a writer stores its blocks
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockFormat {
+    /// LZ4 over a block it shrinks
+    pub compress: bool,
+    /// The packed layout for an integer, timestamp or text id block it
+    /// shrinks; a file with such a block is not read by a build older
+    /// than the layout
+    pub pack: bool,
+}
+
+impl From<bool> for BlockFormat {
+    /// Packed blocks, compressed when `compress`
+    fn from(compress: bool) -> Self {
+        Self {
+            compress,
+            pack: true,
+        }
+    }
+}
+
+/// A block's stored bytes, its length once the codec is undone, and its
+/// codec and encoding
+type EncodedBlock = (Vec<u8>, usize, (u8, u8));
+
+/// A written block's offset, stored length, decompressed length, CRC-32C
+/// of the stored bytes, and codec and encoding
+type WrittenBlock = (u64, usize, usize, u32, (u8, u8));
+
+/// Encodes one column's cells into `block`: packed when `format` asks and
+/// that shrinks them, then LZ4-compressed when it asks and that shrinks
+/// them; returns the length the codec decodes to, the codec and the
+/// encoding
+fn encode_block(
+    cells: &TypedCells<'_>,
+    format: BlockFormat,
+    block: &mut Vec<u8>,
+) -> Result<(usize, (u8, u8))> {
+    use super::format::{ENCODING_PACKED, ENCODING_PLAIN};
+    use super::v5::{CODEC_LZ4, CODEC_RAW};
+    let packed = match format.pack {
+        true => super::format::pack_typed_block(cells),
+        false => None,
+    };
+    let (encoded, encoding) = match packed {
+        Some(packed) => (packed, ENCODING_PACKED),
+        None => (serialize_typed_block(cells), ENCODING_PLAIN),
+    };
     let decoded = encoded.len();
-    if compress {
+    if format.compress {
         block.clear();
         block.resize(lz4_flex::block::get_maximum_output_size(decoded), 0);
         let n = lz4_flex::block::compress_into(&encoded, block)
             .map_err(|e| Error::internal(format!("LZ4: {e}")))?;
         if n < decoded {
             block.truncate(n);
-            return Ok(decoded);
+            return Ok((decoded, (CODEC_LZ4, encoding)));
         }
     }
     *block = encoded;
-    Ok(decoded)
+    Ok((decoded, (CODEC_RAW, encoding)))
 }
 
-/// One row group's cells and, once encoded, its blocks by column with
-/// their decoded lengths
+/// One row group's cells and, once encoded, its blocks by column
 struct EncodeJob {
     group: Accumulators,
-    blocks: Vec<(Vec<u8>, usize)>,
+    blocks: Vec<EncodedBlock>,
     result: Result<()>,
 }
 
 impl EncodeJob {
-    fn run(&mut self, compress: bool) {
+    fn run(&mut self, format: BlockFormat) {
         let group = &self.group;
         self.result =
             self.blocks
                 .iter_mut()
                 .enumerate()
-                .try_for_each(|(col_idx, (block, decoded))| {
-                    *decoded = encode_block(&group.cells(col_idx), compress, block)?;
+                .try_for_each(|(col_idx, (block, decoded, kind))| {
+                    (*decoded, *kind) = encode_block(&group.cells(col_idx), format, block)?;
                     Ok(())
                 });
     }
@@ -102,7 +145,7 @@ impl EncodeJob {
 /// of its own when the build has threads: a group is encoded while the
 /// next one accumulates
 struct Encoder {
-    compress: bool,
+    format: BlockFormat,
     /// Whether a job was handed over and not taken back
     out: bool,
     #[cfg(feature = "parallel")]
@@ -115,9 +158,9 @@ struct Encoder {
 }
 
 impl Encoder {
-    fn new(compress: bool) -> Self {
+    fn new(format: BlockFormat) -> Self {
         Self {
-            compress,
+            format,
             out: false,
             #[cfg(feature = "parallel")]
             channel: None,
@@ -134,12 +177,12 @@ impl Encoder {
             if self.channel.is_none() {
                 let (jobs, inbox) = std::sync::mpsc::sync_channel::<EncodeJob>(1);
                 let (outbox, done) = std::sync::mpsc::sync_channel::<EncodeJob>(1);
-                let compress = self.compress;
+                let format = self.format;
                 std::thread::Builder::new()
                     .name("stoolap-volume-encode".into())
                     .spawn(move || {
                         for mut job in inbox {
-                            job.run(compress);
+                            job.run(format);
                             if outbox.send(job).is_err() {
                                 break;
                             }
@@ -157,7 +200,7 @@ impl Encoder {
         #[cfg(not(feature = "parallel"))]
         {
             let mut job = job;
-            job.run(self.compress);
+            job.run(self.format);
             self.done = Some(job);
         }
         self.out = true;
@@ -197,15 +240,16 @@ pub struct VolumeFileWriter {
     /// The accumulators and block buffers of the last group written,
     /// taken by the next group handed to the encoder
     spare: Option<Accumulators>,
-    spare_blocks: Option<Vec<(Vec<u8>, usize)>>,
+    spare_blocks: Option<Vec<EncodedBlock>>,
     final_path: PathBuf,
     blocks_path: PathBuf,
     blocks: Option<BufWriter<File>>,
     /// Bytes written to the file so far, the next block's position
     block_pos: u64,
     /// By column, by group: (position in the file, compressed length,
-    /// decompressed length, CRC-32C of the stored bytes)
-    index: Vec<Vec<(u64, usize, usize, u32)>>,
+    /// decompressed length, CRC-32C of the stored bytes, codec and
+    /// encoding)
+    index: Vec<Vec<WrittenBlock>>,
     /// Every block written, in file order, for the block table
     entries: Vec<super::v5::BlockEntry>,
     finished: bool,
@@ -244,14 +288,14 @@ impl VolumeFileWriter {
         volume_id: u64,
         schema: &Schema,
         expected_rows: usize,
-        compress: bool,
+        format: impl Into<BlockFormat>,
     ) -> Result<Self> {
         let table_dir = dir.join(table_name);
         std::fs::create_dir_all(&table_dir)
             .map_err(|e| io_error("failed to create volume dir", e))?;
         let final_path =
             table_dir.join(format!("vol_{:016x}.{}", volume_id, super::io::VOLUME_EXT));
-        Self::at(final_path, volume_id, schema, expected_rows, compress)
+        Self::at(final_path, volume_id, schema, expected_rows, format)
     }
 
     /// A writer for the file at `final_path`, whose directory exists
@@ -260,7 +304,7 @@ impl VolumeFileWriter {
         volume_id: u64,
         schema: &Schema,
         expected_rows: usize,
-        compress: bool,
+        format: impl Into<BlockFormat>,
     ) -> Result<Self> {
         let blocks_path = block_file_path(&final_path);
         let blocks = std::fs::OpenOptions::new()
@@ -282,7 +326,7 @@ impl VolumeFileWriter {
             builder: Some(builder),
             group_rows: None,
             cut: MIN_GROUP_ROWS,
-            encoder: Encoder::new(compress),
+            encoder: Encoder::new(format.into()),
             spare: None,
             spare_blocks: None,
             final_path,
@@ -569,7 +613,7 @@ impl VolumeFileWriter {
         }
         let blocks = match self.spare_blocks.take() {
             Some(blocks) => blocks,
-            None => vec![(Vec::new(), 0); group.columns()],
+            None => vec![(Vec::new(), 0, (0, 0)); group.columns()],
         };
         self.encoder.submit(EncodeJob {
             group,
@@ -595,7 +639,7 @@ impl VolumeFileWriter {
             .blocks
             .as_mut()
             .ok_or_else(|| Error::internal("volume writer already finished"))?;
-        for (col_idx, (bytes, decompressed_len)) in blocks.iter().enumerate() {
+        for (col_idx, (bytes, decompressed_len, kind)) in blocks.iter().enumerate() {
             file.write_all(bytes)
                 .map_err(|e| io_error("failed to write volume block", e))?;
             let group = self.index[col_idx].len();
@@ -605,9 +649,16 @@ impl VolumeFileWriter {
                 *decompressed_len,
                 col_idx,
                 group,
+                *kind,
             )
             .map_err(|e| io_error("V5 block", e))?;
-            self.index[col_idx].push((self.block_pos, bytes.len(), *decompressed_len, entry.crc()));
+            self.index[col_idx].push((
+                self.block_pos,
+                bytes.len(),
+                *decompressed_len,
+                entry.crc(),
+                *kind,
+            ));
             self.entries.push(entry);
             self.block_pos += bytes.len() as u64;
         }
@@ -668,9 +719,18 @@ impl VolumeFileWriter {
                 .map_err(|e| io_error("failed to write volume file", e))?;
         let _ = meta.file_identity.set(identity);
         {
-            let file = blocks
+            let mut file = blocks
                 .into_inner()
                 .map_err(|e| io_error("failed to flush volume file", e.into_error()))?;
+            // The header was written before any block was: it names the
+            // reader the blocks turned out to need
+            let reader = super::v5::reader_for(&self.entries);
+            if reader != super::v5::reader_for(&[]) {
+                use std::io::{Seek, SeekFrom};
+                file.seek(SeekFrom::Start(super::v5::HEADER_READER_AT))
+                    .and_then(|_| file.write_all(&reader.to_le_bytes()))
+                    .map_err(|e| io_error("failed to write volume header", e))?;
+            }
             super::io::sync_ordered(&file)
                 .map_err(|e| io_error("failed to fsync volume tmp file", e))?;
         }
@@ -725,17 +785,19 @@ impl VolumeFileWriter {
         let mut comp_lens = Vec::with_capacity(col_count);
         let mut decomp_lens = Vec::with_capacity(col_count);
         let mut crcs = Vec::with_capacity(col_count);
+        let mut block_kinds = Vec::with_capacity(col_count);
         for col in &self.index {
             let mut col_offsets = Vec::with_capacity(num_groups);
             let mut col_comp = Vec::with_capacity(num_groups);
             let mut col_decomp = Vec::with_capacity(num_groups);
             let mut col_crcs = Vec::with_capacity(num_groups);
-            for &(position, compressed_len, decompressed_len, crc) in col {
+            for &(position, compressed_len, decompressed_len, crc, _) in col {
                 col_offsets.push(position);
                 col_comp.push(compressed_len);
                 col_decomp.push(decompressed_len);
                 col_crcs.push(crc);
             }
+            block_kinds.push(col.iter().map(|block| block.4).collect());
             offsets.push(col_offsets);
             comp_lens.push(col_comp);
             decomp_lens.push(col_decomp);
@@ -766,6 +828,7 @@ impl VolumeFileWriter {
             meta.row_count,
         );
         store.check_blocks(crcs);
+        store.block_kinds(block_kinds);
         store.build_from_row_ids(meta.row_id_column, &meta.row_ids);
         let mut unique_indices = crate::common::KeyMap::default();
         for UniqueIndexing { columns, entries } in std::mem::take(&mut self.unique) {

@@ -314,6 +314,9 @@ pub struct PersistenceManager {
     running: AtomicBool,
     /// Whether volumes are written compressed, as configured at open
     volume_compression: bool,
+    /// Whether volumes are written with packed blocks, as configured at
+    /// open
+    volume_packing: bool,
 }
 
 impl PersistenceManager {
@@ -328,6 +331,7 @@ impl PersistenceManager {
                 enabled: AtomicBool::new(false),
                 running: AtomicBool::new(false),
                 volume_compression: config.volume_compression,
+                volume_packing: config.volume_packing,
             });
         }
 
@@ -352,6 +356,7 @@ impl PersistenceManager {
             enabled: AtomicBool::new(true),
             running: AtomicBool::new(false),
             volume_compression: config.volume_compression,
+            volume_packing: config.volume_packing,
         };
 
         pm.meta.last_wal_lsn.store(initial_lsn, Ordering::Release);
@@ -362,6 +367,14 @@ impl PersistenceManager {
     /// Whether volumes are written compressed
     pub fn volume_compression(&self) -> bool {
         self.volume_compression
+    }
+
+    /// How volumes store their blocks
+    pub fn volume_format(&self) -> crate::storage::volume::output::BlockFormat {
+        crate::storage::volume::output::BlockFormat {
+            compress: self.volume_compression,
+            pack: self.volume_packing,
+        }
     }
 
     /// Check if persistence is enabled

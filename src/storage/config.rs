@@ -90,6 +90,12 @@ pub struct PersistenceConfig {
     /// Default: true
     pub volume_compression: bool,
 
+    /// Store integer, timestamp and text id blocks of cold volume files in
+    /// the bytes their values need; a build older than this layout does
+    /// not read a file written with it
+    /// Default: true
+    pub volume_packing: bool,
+
     /// Minimum data size (bytes) before attempting compression
     /// Default: 64
     pub compression_threshold: usize,
@@ -134,6 +140,7 @@ impl Default for PersistenceConfig {
             sync_interval_ms: 1000,         // 1 second between syncs
             wal_compression: true,          // Enable WAL compression
             volume_compression: true,       // Enable volume LZ4 compression
+            volume_packing: true,           // Pack integer and text id blocks
             compression_threshold: 64,      // Compress entries >= 64 bytes
             keep_snapshots: 3,              // Keep 3 backup snapshots per table
             checkpoint_on_close: true,      // Seal all data on clean shutdown
@@ -159,6 +166,7 @@ impl PersistenceConfig {
             sync_interval_ms: 0,            // Immediate sync
             wal_compression: true,
             volume_compression: true,
+            volume_packing: true,
             compression_threshold: 64,
             keep_snapshots: 3,
             checkpoint_on_close: true,
@@ -182,6 +190,7 @@ impl PersistenceConfig {
             sync_interval_ms: 100,           // Less frequent sync
             wal_compression: true,
             volume_compression: true,
+            volume_packing: true,
             compression_threshold: 64,
             keep_snapshots: 3,
             checkpoint_on_close: true,

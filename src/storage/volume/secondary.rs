@@ -4805,7 +4805,13 @@ fn decode_allowance(volume: &super::writer::FrozenVolume, column: usize) -> usiz
         .unwrap_or(0);
     // The compressed block is at most the LZ4 bound of its bytes
     let compressed = decompressed + decompressed / 255 + 16;
+    // A packed block is laid out plain before it is decoded
+    let plain = match store.has_packed_blocks(column) {
+        true => store.group_size() * 9,
+        false => 0,
+    };
     compressed
+        + plain
         + decompressed
         + store.group_size() * (std::mem::size_of::<i64>() + std::mem::size_of::<bool>())
 }

@@ -512,6 +512,19 @@ impl Database {
                         config.persistence.volume_compression =
                             matches!(value.to_lowercase().as_str(), "on" | "true" | "1" | "yes");
                     }
+                    // Volume block layout: volume_encoding=packed|plain
+                    "volume_encoding" => {
+                        config.persistence.volume_packing = match value.to_lowercase().as_str() {
+                            "packed" => true,
+                            "plain" => false,
+                            _ => {
+                                return Err(Error::invalid_argument(format!(
+                                    "invalid volume_encoding: '{}' (packed or plain)",
+                                    value
+                                )))
+                            }
+                        };
+                    }
                     // All compressions (WAL + volume): compression=on|off
                     // Also accepts snapshot_compression for backward compatibility
                     "compression" | "snapshot_compression" => {

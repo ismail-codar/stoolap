@@ -558,7 +558,7 @@ fn prepare_cold(
                 metas.iter().find(|meta| meta.segment_id == seg_id),
                 &unique,
                 &identities,
-                pm.volume_compression(),
+                pm.volume_format(),
             )?;
             Ok(Some((retyped, rewrite)))
         })();
@@ -595,7 +595,7 @@ fn rewrite_volume(
     source_meta: Option<&SegmentMeta>,
     unique: &[Vec<usize>],
     identities: &[SideTarget],
-    compress: bool,
+    compress: crate::storage::volume::output::BlockFormat,
 ) -> Result<Rewrite> {
     let mapping = writer::compute_rewrite_mapping(
         schema,

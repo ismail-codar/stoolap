@@ -56,3 +56,165 @@ fn test_keys_up_to_the_largest_integer_survive_a_checkpoint_and_reopen() {
         assert_eq!(ids.last(), Some(&i64::MAX), "{table}");
     }
 }
+
+/// Table t with rows `from..=to`: an ascending key, an integer and a text
+/// column with NULLs among their values, a timestamp and a float
+fn fill(db: &Database, from: i64, to: i64) {
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, k INTEGER, name TEXT, \
+         at TIMESTAMP, f FLOAT)",
+        (),
+    )
+    .unwrap();
+    db.execute(
+        &format!(
+            "INSERT INTO t SELECT g.value, \
+             CASE WHEN g.value % 7 = 0 THEN NULL ELSE g.value * 3 - 5000 END, \
+             CASE WHEN g.value % 5 = 0 THEN NULL ELSE 'n' || (g.value % 300) END, \
+             TIMESTAMP '2024-01-01 00:00:00' + (g.value * INTERVAL '1 minute'), \
+             g.value / 4.0 FROM generate_series({from}, {to}) g"
+        ),
+        (),
+    )
+    .unwrap();
+}
+
+/// What t answers to statements that read every column, by row, by group
+/// and through a filter
+fn answers(db: &Database) -> Vec<String> {
+    [
+        "SELECT COUNT(*), SUM(k), COUNT(k), COUNT(name), COUNT(DISTINCT name), SUM(f) FROM t",
+        "SELECT id, k, name, at, f FROM t WHERE id % 97 = 3 ORDER BY id",
+        "SELECT name, COUNT(*), MIN(k), MAX(at) FROM t GROUP BY name ORDER BY name",
+        "SELECT id FROM t WHERE k = 1300 OR name = 'n17' ORDER BY id LIMIT 50",
+        "SELECT MIN(at), MAX(at), MIN(k), MAX(k) FROM t WHERE id > 1000",
+    ]
+    .iter()
+    .flat_map(|sql| {
+        let rows = db.query(sql, ()).unwrap();
+        let columns = rows.columns().len();
+        rows.map(move |row| {
+            let row = row.unwrap();
+            let cells: Vec<String> = (0..columns)
+                .map(|i| format!("{:?}", row.get::<stoolap::core::Value>(i).unwrap()))
+                .collect();
+            cells.join("|")
+        })
+        .collect::<Vec<_>>()
+    })
+    .collect()
+}
+
+fn volume_files(db_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files: Vec<_> = std::fs::read_dir(db_dir.join("volumes").join("t"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "vol"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// The reader version a volume file's header asks for, and how many of its
+/// blocks are packed
+fn reader_and_packed_blocks(path: &std::path::Path) -> (u32, u32) {
+    let bytes = std::fs::read(path).unwrap();
+    assert_eq!(&bytes[..4], b"STV5");
+    let reader = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    let report = stoolap::storage::volume::io::volume_size_report(path).unwrap();
+    (reader, report.columns.iter().map(|c| c.packed_blocks).sum())
+}
+
+/// The answers of the same rows held in memory, never sealed
+fn expected(to: i64) -> Vec<String> {
+    let db = Database::open(&format!("memory://volume_format_{to}")).unwrap();
+    fill(&db, 1, to);
+    answers(&db)
+}
+
+#[test]
+fn test_a_sealed_table_packs_its_blocks_and_answers_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("packed");
+    let dsn = format!("file://{}", db_dir.display());
+    let db = Database::open(&dsn).unwrap();
+    fill(&db, 1, 150_000);
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.close().unwrap();
+    drop(db);
+    let files = volume_files(&db_dir);
+    assert!(!files.is_empty(), "t was not sealed");
+    for file in &files {
+        let (reader, packed) = reader_and_packed_blocks(file);
+        assert_eq!(reader, 2, "{file:?} asks for the reader of packed blocks");
+        assert!(packed > 0, "{file:?} has no packed block");
+    }
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(answers(&db), expected(150_000));
+}
+
+#[test]
+fn test_plain_encoding_writes_the_files_an_older_build_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("plain");
+    let dsn = format!("file://{}?volume_encoding=plain", db_dir.display());
+    let db = Database::open(&dsn).unwrap();
+    fill(&db, 1, 70_000);
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.close().unwrap();
+    drop(db);
+    let files = volume_files(&db_dir);
+    assert!(!files.is_empty(), "t was not sealed");
+    for file in &files {
+        assert_eq!(reader_and_packed_blocks(file), (1, 0), "{file:?}");
+    }
+    let db = Database::open(&dsn).unwrap();
+    assert_eq!(answers(&db), expected(70_000));
+}
+
+#[test]
+fn test_plain_and_packed_volumes_of_one_table_answer_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("mixed");
+    // Volumes of the target size, so the second seal leaves the first be
+    let sized = "target_volume_rows=65536&compact_threshold=100";
+    let plain = format!("file://{}?volume_encoding=plain&{sized}", db_dir.display());
+    let db = Database::open(&plain).unwrap();
+    fill(&db, 1, 65_536);
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.close().unwrap();
+    drop(db);
+    let packed = format!("file://{}?{sized}", db_dir.display());
+    let db = Database::open(&packed).unwrap();
+    fill(&db, 65_537, 131_072);
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.close().unwrap();
+    drop(db);
+    let readers: Vec<u32> = volume_files(&db_dir)
+        .iter()
+        .map(|file| reader_and_packed_blocks(file).0)
+        .collect();
+    assert_eq!(readers, [1, 2]);
+    let db = Database::open(&packed).unwrap();
+    assert_eq!(answers(&db), expected(131_072));
+    db.close().unwrap();
+    drop(db);
+    // Merged into volumes of the open's own layout, the rows are the same
+    let merging = format!("file://{}?compact_threshold=2", db_dir.display());
+    let db = Database::open(&merging).unwrap();
+    fill(&db, 131_073, 131_200);
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    db.execute("PRAGMA CHECKPOINT", ()).unwrap();
+    assert_eq!(answers(&db), expected(131_200));
+}
+
+#[test]
+fn test_an_unknown_volume_encoding_is_refused_at_the_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}?volume_encoding=wide", dir.path().display());
+    let error = match Database::open(&dsn) {
+        Ok(_) => panic!("opened with an unknown volume_encoding"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("volume_encoding"), "{error}");
+}

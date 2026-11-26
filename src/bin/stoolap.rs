@@ -66,6 +66,8 @@ PERSISTENCE DSN PARAMETERS:\n\
   compression=on|off          WAL + volume LZ4 compression (default: on)\n\
   wal_compression=on|off      WAL compression only (default: on)\n\
   volume_compression=on|off   Volume LZ4 compression only (default: on)\n\
+  volume_encoding=packed|plain  Volume block layout (default: packed);\n\
+    plain keeps files readable by older builds\n\
   keep_snapshots=COUNT        Backup snapshots per table (default: 3)\n\
   checkpoint_on_close=on|off  Checkpoint on shutdown (default: on)\n\
   wal_max_size=BYTES          Max WAL file size before rotation (default: 67108864)\n\

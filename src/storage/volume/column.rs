@@ -921,7 +921,7 @@ impl ColumnBloomFilter {
         let distinct = -(bits as f64 / 3.0) * (1.0 - ones as f64 / bits as f64).ln();
         let target = ((distinct * 10.0).ceil() as usize).max(64);
         let mut words = self.bits.len();
-        while words % 2 == 0 && words * 32 >= target {
+        while words.is_multiple_of(2) && words * 32 >= target {
             words /= 2;
         }
         if words == self.bits.len() {

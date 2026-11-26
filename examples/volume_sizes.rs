@@ -114,6 +114,7 @@ fn main() {
                 sum.decoded += c.decoded;
                 sum.blocks += c.blocks;
                 sum.raw_blocks += c.raw_blocks;
+                sum.packed_blocks += c.packed_blocks;
             }
         }
         if sizes.volumes == 0 {
@@ -141,11 +142,12 @@ fn main() {
         }
         for (i, c) in sizes.columns.iter().enumerate() {
             println!(
-                "    column {i:<3} {:>10.3} MB  (decoded {:.3} MB, {} blocks, {} raw)",
+                "    column {i:<3} {:>10.3} MB  (decoded {:.3} MB, {} blocks, {} raw, {} packed)",
                 c.stored as f64 / MB,
                 c.decoded as f64 / MB,
                 c.blocks,
-                c.raw_blocks
+                c.raw_blocks,
+                c.packed_blocks
             );
         }
         total.volumes += sizes.volumes;

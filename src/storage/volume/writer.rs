@@ -632,6 +632,9 @@ pub struct CompressedBlockStore {
     source: BlockSource,
     /// decompressed_lens[col_idx][group_idx] = exact decompressed size
     decompressed_lens: Vec<Vec<usize>>,
+    /// Each block's codec and encoding, by column and group, where the
+    /// file lists them; empty for plain blocks told raw from LZ4 by length
+    block_kinds: Vec<Vec<(u8, u8)>>,
     /// Column type tags (COL_INT64, COL_FLOAT64, etc.) for deserialization
     col_type_tags: Vec<u8>,
     /// Ext type per column (only meaningful for COL_BYTES columns)
@@ -862,6 +865,7 @@ impl CompressedBlockStore {
         Ok(Self {
             source: BlockSource::Memory(all_blocks),
             decompressed_lens: all_decomp_lens,
+            block_kinds: Vec::new(),
             col_type_tags,
             col_ext_types,
             col_dicts,
@@ -891,6 +895,7 @@ impl CompressedBlockStore {
         Self {
             source: BlockSource::Memory(blocks),
             decompressed_lens,
+            block_kinds: Vec::new(),
             col_type_tags,
             col_ext_types,
             col_dicts,
@@ -926,6 +931,7 @@ impl CompressedBlockStore {
                 crcs: None,
             },
             decompressed_lens,
+            block_kinds: Vec::new(),
             col_type_tags,
             col_ext_types,
             col_dicts,
@@ -943,6 +949,31 @@ impl CompressedBlockStore {
     pub(crate) fn check_blocks(&mut self, block_crcs: Vec<Vec<u32>>) {
         if let BlockSource::File { crcs, .. } = &mut self.source {
             *crcs = Some(block_crcs);
+        }
+    }
+
+    /// Decodes every block by the codec and encoding `kinds` gives it, by
+    /// column and group as the offsets are
+    pub(crate) fn block_kinds(&mut self, kinds: Vec<Vec<(u8, u8)>>) {
+        self.block_kinds = kinds;
+    }
+
+    /// Whether some block of the column is packed, so decoding it takes
+    /// the plain layout's bytes besides its own
+    pub(crate) fn has_packed_blocks(&self, col_idx: usize) -> bool {
+        self.block_kinds.get(col_idx).is_some_and(|col| {
+            col.iter()
+                .any(|kind| kind.1 == super::format::ENCODING_PACKED)
+        })
+    }
+
+    /// The codec and encoding of a block `stored` bytes long that decodes
+    /// to `decomp_len`
+    fn block_kind(&self, col_idx: usize, gi: usize, stored: usize, decomp_len: usize) -> (u8, u8) {
+        match self.block_kinds.get(col_idx).and_then(|col| col.get(gi)) {
+            Some(&kind) => kind,
+            None if stored == decomp_len => (super::v5::CODEC_RAW, super::format::ENCODING_PLAIN),
+            None => (super::v5::CODEC_LZ4, super::format::ENCODING_PLAIN),
         }
     }
 
@@ -1097,7 +1128,12 @@ impl CompressedBlockStore {
         // Validate all group lengths before reserving the full-column buffers.
         let mut max_decomp = 0;
         for gi in 0..num_groups {
-            let (len, _) = self.block_layout(col_idx, gi, type_tag, num_groups)?;
+            let stored = match &self.source {
+                BlockSource::Memory(blocks) => blocks[col_idx].get(gi).map(Vec::len),
+                BlockSource::File { lens, .. } => lens[col_idx].get(gi).copied(),
+            };
+            let (len, ..) =
+                self.block_layout(col_idx, gi, type_tag, num_groups, stored.unwrap_or(0))?;
             max_decomp = max_decomp.max(len);
         }
         let mut lz4_buf = Vec::new();
@@ -1299,7 +1335,8 @@ impl CompressedBlockStore {
         gi: usize,
         type_tag: u8,
         num_groups: usize,
-    ) -> std::io::Result<(usize, usize)> {
+        stored: usize,
+    ) -> std::io::Result<(usize, usize, (u8, u8))> {
         let decomp_len = *self
             .decompressed_lens
             .get(col_idx)
@@ -1322,6 +1359,22 @@ impl CompressedBlockStore {
                 ));
             }
         };
+        let kind = self.block_kind(col_idx, gi, stored, decomp_len);
+        if kind.1 == super::format::ENCODING_PACKED {
+            // A packed block is shorter than the plain layout of its rows,
+            // which only the integer layouts have one for
+            let plain = match row_bytes {
+                9 | 5 => group_rows.checked_mul(row_bytes),
+                _ => None,
+            };
+            if plain.is_none_or(|plain| decomp_len >= plain) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid packed block length",
+                ));
+            }
+            return Ok((decomp_len, group_rows, kind));
+        }
         if (row_bytes != 0 && group_rows.checked_mul(row_bytes) != Some(decomp_len))
             || decomp_len > isize::MAX as usize
         {
@@ -1341,7 +1394,46 @@ impl CompressedBlockStore {
                 "invalid bytes block length",
             ));
         }
-        Ok((decomp_len, group_rows))
+        Ok((decomp_len, group_rows, kind))
+    }
+
+    /// `block` with its codec undone into `out`, `decomp_len` bytes
+    fn undo_codec(
+        codec: u8,
+        block: &[u8],
+        out: &mut [u8],
+        (col_idx, gi, num_groups): (usize, usize, usize),
+    ) -> std::io::Result<()> {
+        let corrupt = |e: &dyn std::fmt::Display| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "corrupt block: col={}, group={}/{}: {}",
+                    col_idx, gi, num_groups, e
+                ),
+            )
+        };
+        let decoded_len = match codec {
+            super::v5::CODEC_LZ4 => {
+                lz4_flex::decompress_into(block, out).map_err(|e| corrupt(&e))?
+            }
+            other => return Err(corrupt(&format!("codec {other}"))),
+        };
+        if decoded_len != out.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "LZ4 decoded length does not match block length",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The plain layout of a packed block of `group_rows` cells
+    fn unpacked(packed: &[u8], type_tag: u8, group_rows: usize) -> std::io::Result<Vec<u8>> {
+        let plain_width = if type_tag == COL_DICTIONARY { 4 } else { 8 };
+        let mut plain = Vec::new();
+        super::format::unpack_block(packed, group_rows, plain_width, &mut plain)?;
+        Ok(plain)
     }
 
     /// Decompress and deserialize a single block with context in error messages.
@@ -1358,38 +1450,24 @@ impl CompressedBlockStore {
     ) -> std::io::Result<ColumnData> {
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::block_decoded();
-        let (decomp_len, group_rows) = self.block_layout(col_idx, gi, type_tag, num_groups)?;
-        let raw_bytes = if block.len() == decomp_len {
-            return deserialize_column_block(
-                Cow::Borrowed(block),
-                type_tag,
-                group_rows,
-                dict,
-                ext_type,
-            );
+        let (decomp_len, group_rows, (codec, encoding)) =
+            self.block_layout(col_idx, gi, type_tag, num_groups, block.len())?;
+        let packed = encoding == super::format::ENCODING_PACKED;
+        let bytes = if codec == super::v5::CODEC_RAW {
+            Cow::Borrowed(block)
         } else {
             let mut raw = Vec::new();
             raw.try_reserve_exact(decomp_len)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e))?;
             raw.resize(decomp_len, 0);
-            let decoded_len = lz4_flex::decompress_into(block, &mut raw).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "corrupt block: col={}, group={}/{}: {}",
-                        col_idx, gi, num_groups, e
-                    ),
-                )
-            })?;
-            if decoded_len != decomp_len {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "LZ4 decoded length does not match block length",
-                ));
-            }
-            raw
+            Self::undo_codec(codec, block, &mut raw, (col_idx, gi, num_groups))?;
+            Cow::Owned(raw)
         };
-        deserialize_column_block(Cow::Owned(raw_bytes), type_tag, group_rows, dict, ext_type)
+        let bytes = match packed {
+            true => Cow::Owned(Self::unpacked(&bytes, type_tag, group_rows)?),
+            false => bytes,
+        };
+        deserialize_column_block(bytes, type_tag, group_rows, dict, ext_type)
     }
 
     /// Decompress and deserialize a single block, appending directly into
@@ -1415,43 +1493,32 @@ impl CompressedBlockStore {
     ) -> std::io::Result<()> {
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::block_decoded();
-        let (decomp_len, group_rows) = self.block_layout(col_idx, gi, type_tag, num_groups)?;
-        if block.len() == decomp_len {
-            return deserialize_column_block_into(
+        let (decomp_len, group_rows, (codec, encoding)) =
+            self.block_layout(col_idx, gi, type_tag, num_groups, block.len())?;
+        let bytes = if codec == super::v5::CODEC_RAW {
+            block
+        } else {
+            // Reuse caller's scratch buffer (grows once, reused across groups).
+            if lz4_buf.len() < decomp_len {
+                lz4_buf.resize(decomp_len, 0);
+            }
+            Self::undo_codec(
+                codec,
                 block,
-                type_tag,
-                group_rows,
-                nulls_out,
-                i64_out,
-                f64_out,
-                u32_out,
-                bool_out,
-                bytes_data_out,
-                bytes_offsets_out,
-            );
-        }
-        // Reuse caller's LZ4 scratch buffer (grows once, reused across groups).
-        if lz4_buf.len() < decomp_len {
-            lz4_buf.resize(decomp_len, 0);
-        }
-        let decoded_len =
-            lz4_flex::decompress_into(block, &mut lz4_buf[..decomp_len]).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "corrupt block: col={}, group={}/{}: {}",
-                        col_idx, gi, num_groups, e
-                    ),
-                )
-            })?;
-        if decoded_len != decomp_len {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "LZ4 decoded length does not match block length",
-            ));
-        }
+                &mut lz4_buf[..decomp_len],
+                (col_idx, gi, num_groups),
+            )?;
+            &lz4_buf[..decomp_len]
+        };
+        let plain;
+        let bytes = if encoding == super::format::ENCODING_PACKED {
+            plain = Self::unpacked(bytes, type_tag, group_rows)?;
+            &plain[..]
+        } else {
+            bytes
+        };
         deserialize_column_block_into(
-            &lz4_buf[..decomp_len],
+            bytes,
             type_tag,
             group_rows,
             nulls_out,

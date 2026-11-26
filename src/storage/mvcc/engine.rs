@@ -8083,7 +8083,7 @@ impl MVCCEngine {
             // Build compacted volumes, splitting at target_volume_rows boundary.
             // Only one Row is materialized at a time, avoiding O(N) memory.
             let vol_dir = pm.path().join("volumes");
-            let compress = self.config.read().persistence.volume_compression;
+            let compress = pm.volume_format();
 
             // The merged volumes hold their rows in row id order, or in key
             // order for a clustered table, read through each volume's mapping
@@ -8729,7 +8729,7 @@ impl MVCCEngine {
             let vol_dir = pm.path().join("volumes");
 
             // Build volumes from rows, splitting at target_volume_rows boundary.
-            let compress = self.config.read().persistence.volume_compression;
+            let compress = pm.volume_format();
             // Each volume streams to its file a row group at a time, its
             // unique indexes built as the rows pass, so the first INSERT
             // after the seal reads no column whole

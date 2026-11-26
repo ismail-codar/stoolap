@@ -480,13 +480,14 @@ fn read_volume_v4(
 
 /// A volume whose columns are read from `handle` a group at a time, each
 /// block where `blocks` (offsets, stored and decoded lengths, by column
-/// and group) places it, checked against `crcs` on every read when given
+/// and group) places it; `listed` gives each block's CRC, checked on every
+/// read, and its codec and encoding, where the file lists them
 fn file_volume(
     handle: std::sync::Arc<super::writer::VolumeFile>,
     meta: super::format::VolumeMetadata,
     (all_offsets, all_comp_lens, all_decomp_lens): BlockPlaces,
     group_size: usize,
-    crcs: Option<Vec<Vec<u32>>>,
+    listed: Option<BlockChecks>,
     locator: Option<super::writer::LocatorPlace>,
 ) -> FrozenVolume {
     let col_data_types = meta.column_types.clone();
@@ -514,8 +515,9 @@ fn file_volume(
         group_size,
         meta.row_count,
     );
-    if let Some(crcs) = crcs {
+    if let Some((crcs, kinds)) = listed {
         store.check_blocks(crcs);
+        store.block_kinds(kinds);
     }
     let row_ids = Arc::new(meta.row_ids);
     store.build_from_row_ids(meta.row_id_column, &row_ids);
@@ -552,6 +554,9 @@ fn file_volume(
 /// Every block's offset, stored length and decoded length, by column and
 /// group
 type BlockPlaces = (Vec<Vec<u64>>, Vec<Vec<usize>>, Vec<Vec<usize>>);
+
+/// Every block's CRC-32C, and its codec and encoding, by column and group
+type BlockChecks = (Vec<Vec<u32>>, Vec<Vec<(u8, u8)>>);
 
 /// Reads a V5 volume: the footer, the section table and the sections; the
 /// blocks stay in the file, each checked against its CRC when read
@@ -616,7 +621,7 @@ fn read_volume_v5(
         meta,
         (places.offsets, places.stored, places.decoded),
         group_size,
-        Some(places.crcs),
+        Some((places.crcs, places.kinds)),
         locator,
     );
     let _ = volume.meta.file_identity.set(opened.identity);

@@ -26,7 +26,13 @@ pub(crate) const V5_MAGIC: [u8; 4] = *b"STV5";
 /// The format this writer produces
 const FORMAT_VERSION: u32 = 1;
 /// The newest `min_reader_version` this reader understands
-const READER_VERSION: u32 = 1;
+const READER_VERSION: u32 = 2;
+/// The reader a file of plain blocks, raw or LZ4, asks for
+const PLAIN_READER: u32 = 1;
+/// The reader a file with a packed block asks for
+const PACKED_READER: u32 = 2;
+/// Where the header keeps the reader version the file asks for
+pub(crate) const HEADER_READER_AT: u64 = 8;
 /// Magic, format version, min reader version, reserved
 pub(crate) const HEADER_LEN: u64 = 16;
 /// Section table offset and length, its CRC, footer version, the CRC of
@@ -46,8 +52,8 @@ const REQUIRED: u32 = 1;
 const SECTION_ROOT: u32 = 1;
 const SECTION_BLOCKS: u32 = 2;
 
-const CODEC_RAW: u8 = 0;
-const CODEC_LZ4: u8 = 1;
+pub(crate) const CODEC_RAW: u8 = 0;
+pub(crate) const CODEC_LZ4: u8 = 1;
 /// LZ4 never expands more than this, so a larger decoded length is a lie
 const LZ4_MAX_RATIO: u64 = 255;
 
@@ -66,8 +72,21 @@ pub(crate) fn header() -> [u8; HEADER_LEN as usize] {
     let mut h = [0u8; HEADER_LEN as usize];
     h[0..4].copy_from_slice(&V5_MAGIC);
     h[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-    h[8..12].copy_from_slice(&READER_VERSION.to_le_bytes());
+    h[8..12].copy_from_slice(&PLAIN_READER.to_le_bytes());
     h
+}
+
+/// The reader version a file of `blocks` asks for: the oldest that reads
+/// every one of them
+pub(crate) fn reader_for(blocks: &[BlockEntry]) -> u32 {
+    let plain = |b: &BlockEntry| {
+        b.encoding == super::format::ENCODING_PLAIN && matches!(b.codec, CODEC_RAW | CODEC_LZ4)
+    };
+    if blocks.iter().all(plain) {
+        PLAIN_READER
+    } else {
+        PACKED_READER
+    }
 }
 
 /// One block as written: where, how long stored and decoded, its codec
@@ -80,18 +99,20 @@ pub(crate) struct BlockEntry {
     col: u32,
     group: u32,
     codec: u8,
+    encoding: u8,
     crc: u32,
 }
 
 impl BlockEntry {
-    /// The entry of `stored`, kept raw when it is as long as the decoded
-    /// block, LZ4 otherwise, as both writers store blocks
+    /// The entry of `stored`, `decoded` bytes long once `codec` is undone,
+    /// which `encoding` lays out
     pub(crate) fn new(
         offset: u64,
         stored: &[u8],
         decoded: usize,
         col: usize,
         group: usize,
+        (codec, encoding): (u8, u8),
     ) -> io::Result<Self> {
         let narrow = |v: usize| {
             u32::try_from(v).map_err(|_| {
@@ -104,11 +125,8 @@ impl BlockEntry {
             decoded: decoded as u64,
             col: narrow(col)?,
             group: narrow(group)?,
-            codec: if stored.len() == decoded {
-                CODEC_RAW
-            } else {
-                CODEC_LZ4
-            },
+            codec,
+            encoding,
             crc: checksum(stored),
         })
     }
@@ -146,7 +164,7 @@ pub(crate) fn write_tail<W: Write>(
     let mut root_bytes = Vec::with_capacity(ROOT_LEN);
     root_bytes.extend_from_slice(&(ROOT_LEN as u32).to_le_bytes());
     root_bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    root_bytes.extend_from_slice(&READER_VERSION.to_le_bytes());
+    root_bytes.extend_from_slice(&reader_for(blocks).to_le_bytes());
     root_bytes.extend_from_slice(&root.cols.to_le_bytes());
     root_bytes.extend_from_slice(&root.groups.to_le_bytes());
     root_bytes.extend_from_slice(&root.group_rows.to_le_bytes());
@@ -164,7 +182,7 @@ pub(crate) fn write_tail<W: Write>(
         table.extend_from_slice(&b.decoded.to_le_bytes());
         table.extend_from_slice(&b.col.to_le_bytes());
         table.extend_from_slice(&b.group.to_le_bytes());
-        table.extend_from_slice(&[b.codec, 0, 0, 0]);
+        table.extend_from_slice(&[b.codec, b.encoding, 0, 0]);
         table.extend_from_slice(&b.crc.to_le_bytes());
     }
 
@@ -259,6 +277,8 @@ pub(crate) struct Places {
     pub stored: Vec<Vec<usize>>,
     pub decoded: Vec<Vec<usize>>,
     pub crcs: Vec<Vec<u32>>,
+    /// Each block's codec and encoding
+    pub kinds: Vec<Vec<(u8, u8)>>,
 }
 
 fn invalid(msg: impl Into<String>) -> io::Error {
@@ -463,6 +483,7 @@ impl Opened {
         let mut stored = vec![vec![0usize; groups]; cols];
         let mut decoded = vec![vec![0usize; groups]; cols];
         let mut crcs = vec![vec![0u32; groups]; cols];
+        let mut kinds = vec![vec![(CODEC_RAW, super::format::ENCODING_PLAIN); groups]; cols];
         let sections_start = self.sections_start;
         for e in self.blocks.chunks_exact(self.block_entry) {
             let (at, len, dec) = (u64_at(e, 0), u64_at(e, 8), u64_at(e, 16));
@@ -473,12 +494,16 @@ impl Opened {
             if at < HEADER_LEN || at.checked_add(len).is_none_or(|end| end > sections_start) {
                 return Err(invalid("block outside the block area"));
             }
-            // The decoders tell a raw block by its length: the codec must agree
-            let dec_limit = match e[32] {
+            let (codec, encoding) = (e[32], e[33]);
+            let dec_limit = match codec {
                 CODEC_RAW if len == dec => len,
                 CODEC_LZ4 if len != dec => len.saturating_mul(LZ4_MAX_RATIO).saturating_add(16),
-                _ => return Err(invalid("block codec")),
+                _ => return Err(invalid(format!("block codec {codec}"))),
             };
+            if encoding > super::format::ENCODING_PACKED {
+                return Err(invalid(format!("block encoding {encoding}")));
+            }
+            kinds[col][group] = (codec, encoding);
             offsets[col][group] = at;
             stored[col][group] = bounded(len, sections_start, "block")?;
             decoded[col][group] = bounded(dec, dec_limit, "decoded block")?;
@@ -489,6 +514,7 @@ impl Opened {
             stored,
             decoded,
             crcs,
+            kinds,
         })
     }
 }
@@ -517,6 +543,8 @@ pub struct ColumnSize {
     pub blocks: u32,
     /// How many of them are stored raw
     pub raw_blocks: u32,
+    /// How many of them are packed: narrower than the plain layout
+    pub packed_blocks: u32,
 }
 
 /// Where the bytes of a volume file go: its sections and, by column, its
@@ -571,6 +599,7 @@ pub(crate) fn size_report(
         column.decoded += u64_at(e, 16);
         column.blocks += 1;
         column.raw_blocks += u32::from(e[32] == CODEC_RAW);
+        column.packed_blocks += u32::from(e[33] == super::format::ENCODING_PACKED);
     }
     Ok(SizeReport {
         file_len: len,
@@ -646,8 +675,13 @@ mod tests {
 
     /// One raw block of one column in one group, then `meta` and the tail
     fn file(meta: Vec<V5Section>) -> Vec<u8> {
+        file_of(meta, (CODEC_RAW, 0))
+    }
+
+    /// `file`, its block's entry naming the codec and encoding `kind`
+    fn file_of(meta: Vec<V5Section>, kind: (u8, u8)) -> Vec<u8> {
         let mut out = header().to_vec();
-        let entry = BlockEntry::new(HEADER_LEN, BLOCK, BLOCK.len(), 0, 0).unwrap();
+        let entry = BlockEntry::new(HEADER_LEN, BLOCK, BLOCK.len(), 0, 0, kind).unwrap();
         out.extend_from_slice(BLOCK);
         let root = Root {
             cols: 1,
@@ -714,6 +748,37 @@ mod tests {
         bytes[footer + 16..footer + 20].copy_from_slice(&crc.to_le_bytes());
         let crc = checksum(&bytes[footer..footer + 24]);
         bytes[footer + 24..footer + 28].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    #[test]
+    fn a_block_in_an_unknown_codec_or_encoding_is_refused() {
+        for (kind, what) in [
+            ((9, 0), "block codec 9"),
+            ((CODEC_RAW, 7), "block encoding 7"),
+        ] {
+            let bytes = file_of(known_meta(), kind);
+            let opened = open_bytes(&bytes, &[5, 6]).unwrap();
+            let error = opened.places(1, 1).err().unwrap();
+            assert!(error.to_string().contains(what), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_file_asks_for_the_oldest_reader_that_reads_its_blocks() {
+        let packed = super::super::format::ENCODING_PACKED;
+        for (kind, reader) in [
+            ((CODEC_RAW, 0), PLAIN_READER),
+            ((CODEC_RAW, packed), PACKED_READER),
+        ] {
+            let bytes = file_of(known_meta(), kind);
+            let opened = open_bytes(&bytes, &[5, 6]).unwrap();
+            assert_eq!(opened.places(1, 1).unwrap().kinds, vec![vec![kind]]);
+            // The root's reader version, which the table's first entry places
+            let footer = bytes.len() - FOOTER_LEN as usize;
+            let table = u64_at(&bytes, footer) as usize;
+            let root = u64_at(&bytes, table + 8 + 8) as usize;
+            assert_eq!(u32_at(&bytes, root + 8), reader);
+        }
     }
 
     #[test]

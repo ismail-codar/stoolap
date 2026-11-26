@@ -547,6 +547,174 @@ pub(crate) fn typed_block_len(cells: &super::writer::TypedCells<'_>) -> usize {
     }
 }
 
+/// A block laid out as `serialize_typed_block` writes it
+pub(crate) const ENCODING_PLAIN: u8 = 0;
+/// An integer, timestamp or dictionary id block as `pack_typed_block`
+/// writes it
+pub(crate) const ENCODING_PACKED: u8 = 1;
+
+/// A packed block's head: null mode, delta flag, value width, reserved,
+/// the base (or first) value, the least step
+const PACKED_HEAD: usize = 20;
+const NULLS_NONE: u8 = 0;
+const NULLS_ALL: u8 = 1;
+const NULLS_EACH: u8 = 2;
+
+/// Bytes that hold `range`
+fn bytes_for(range: u64) -> usize {
+    (64 - range.leading_zeros() as usize).div_ceil(8)
+}
+
+/// The cells of an integer, timestamp or dictionary id block in fewer
+/// bytes than the plain layout takes, or None when no narrower layout
+/// exists: each value as its distance from the block's least value, or
+/// from the value before it, in the fewest whole bytes that hold the
+/// widest; the null bytes only when some cells are NULL and some are not
+pub(crate) fn pack_typed_block(cells: &super::writer::TypedCells<'_>) -> Option<Vec<u8>> {
+    use super::writer::TypedCells;
+    match cells {
+        TypedCells::Int64 { values, nulls } | TypedCells::TimestampNanos { values, nulls } => {
+            pack_integers(nulls, 8, |i| values[i])
+        }
+        TypedCells::Dictionary { ids, nulls } => pack_integers(nulls, 4, |i| i64::from(ids[i])),
+        _ => None,
+    }
+}
+
+fn pack_integers(nulls: &[bool], plain_width: usize, at: impl Fn(usize) -> i64) -> Option<Vec<u8>> {
+    let rows = nulls.len();
+    let null_count = nulls.iter().filter(|&&null| null).count();
+    if rows == 0 {
+        return None;
+    }
+    let null_mode = match null_count {
+        0 => NULLS_NONE,
+        n if n == rows => NULLS_ALL,
+        _ => NULLS_EACH,
+    };
+    // A NULL cell takes the value before it, so it costs nothing to keep
+    let mut last = (0..rows).find(|&i| !nulls[i]).map_or(0, &at);
+    let values: Vec<i64> = (0..rows)
+        .map(|i| {
+            if !nulls[i] {
+                last = at(i);
+            }
+            last
+        })
+        .collect();
+    let (mut least, mut most) = (values[0], values[0]);
+    let (mut least_step, mut most_step) = (i128::MAX, i128::MIN);
+    for pair in values.windows(2) {
+        least = least.min(pair[1]);
+        most = most.max(pair[1]);
+        let step = i128::from(pair[1]) - i128::from(pair[0]);
+        least_step = least_step.min(step);
+        most_step = most_step.max(step);
+    }
+    let width = bytes_for((i128::from(most) - i128::from(least)) as u64);
+    let stepped = (rows > 1)
+        .then(|| {
+            let range = u64::try_from(most_step - least_step).ok()?;
+            let base = i64::try_from(least_step).ok()?;
+            Some((bytes_for(range), base))
+        })
+        .flatten()
+        .filter(|&(step_width, _)| step_width < width);
+    let (delta, width, count, second) = match stepped {
+        Some((step_width, base)) => (1u8, step_width, rows - 1, base),
+        None => (0u8, width, rows, 0),
+    };
+    let null_bytes = if null_mode == NULLS_EACH { rows } else { 0 };
+    let len = PACKED_HEAD + count * width + null_bytes;
+    if len >= rows * (1 + plain_width) {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(len);
+    buf.extend_from_slice(&[null_mode, delta, width as u8, 0]);
+    let first = if delta == 1 { values[0] } else { least };
+    buf.extend_from_slice(&first.to_le_bytes());
+    buf.extend_from_slice(&second.to_le_bytes());
+    if delta == 1 {
+        for pair in values.windows(2) {
+            let step = pair[1].wrapping_sub(pair[0]).wrapping_sub(second) as u64;
+            buf.extend_from_slice(&step.to_le_bytes()[..width]);
+        }
+    } else {
+        for &value in &values {
+            let distance = value.wrapping_sub(least) as u64;
+            buf.extend_from_slice(&distance.to_le_bytes()[..width]);
+        }
+    }
+    if null_mode == NULLS_EACH {
+        buf.extend(nulls.iter().map(|&null| u8::from(null)));
+    }
+    Some(buf)
+}
+
+/// The plain layout of a packed block of `rows` cells, each `plain_width`
+/// bytes wide in it, appended to `out`; an error when the block's length
+/// is not the one its head gives for `rows`
+pub(crate) fn unpack_block(
+    packed: &[u8],
+    rows: usize,
+    plain_width: usize,
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    let bad =
+        |what: &str| io::Error::new(io::ErrorKind::InvalidData, format!("packed block: {what}"));
+    if packed.len() < PACKED_HEAD || rows == 0 {
+        return Err(bad("too short"));
+    }
+    let (null_mode, delta, width) = (packed[0], packed[1], packed[2] as usize);
+    if null_mode > NULLS_EACH || delta > 1 || width > 8 {
+        return Err(bad("unknown layout"));
+    }
+    let count = rows - usize::from(delta == 1);
+    let null_bytes = if null_mode == NULLS_EACH { rows } else { 0 };
+    let values_end = count
+        .checked_mul(width)
+        .and_then(|n| n.checked_add(PACKED_HEAD))
+        .filter(|&end| end.checked_add(null_bytes) == Some(packed.len()))
+        .ok_or_else(|| bad("length"))?;
+    let mut word = [0u8; 8];
+    word.copy_from_slice(&packed[4..12]);
+    let first = i64::from_le_bytes(word);
+    word.copy_from_slice(&packed[12..20]);
+    let second = i64::from_le_bytes(word);
+    let nulls = &packed[values_end..];
+    out.try_reserve(rows * (1 + plain_width))
+        .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+    match null_mode {
+        NULLS_NONE => out.resize(out.len() + rows, 0),
+        NULLS_ALL => out.resize(out.len() + rows, 1),
+        _ => out.extend_from_slice(nulls),
+    }
+    let is_null = |row: usize| match null_mode {
+        NULLS_NONE => false,
+        NULLS_ALL => true,
+        _ => nulls[row] != 0,
+    };
+    let stored = |i: usize| {
+        let mut word = [0u8; 8];
+        word[..width].copy_from_slice(&packed[PACKED_HEAD + i * width..][..width]);
+        u64::from_le_bytes(word) as i64
+    };
+    let mut value = first;
+    for row in 0..rows {
+        if delta == 1 {
+            if row > 0 {
+                value = value.wrapping_add(stored(row - 1)).wrapping_add(second);
+            }
+        } else {
+            value = first.wrapping_add(stored(row));
+        }
+        // A NULL cell reads as zero whatever the block kept for it
+        let cell = if is_null(row) { 0 } else { value };
+        out.extend_from_slice(&cell.to_le_bytes()[..plain_width]);
+    }
+    Ok(())
+}
+
 /// One block from typed cells, the encoding `serialize_column_block` gives
 /// the same cells inside a column
 pub(crate) fn serialize_typed_block(cells: &super::writer::TypedCells<'_>) -> Vec<u8> {
@@ -2258,4 +2426,116 @@ pub(crate) fn v5_bloom_places(
             }))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod packed_tests {
+    use super::super::writer::TypedCells;
+    use super::*;
+
+    /// The plain layout a packed block of `values` unpacks to, and the
+    /// packed block's length; None when the cells do not pack
+    fn round_trip(values: &[i64], nulls: &[bool]) -> Option<usize> {
+        let cells = TypedCells::Int64 { values, nulls };
+        let packed = pack_typed_block(&cells)?;
+        let mut plain = Vec::new();
+        unpack_block(&packed, values.len(), 8, &mut plain).unwrap();
+        assert_eq!(plain, serialize_typed_block(&cells));
+        Some(packed.len())
+    }
+
+    #[test]
+    fn integers_take_the_bytes_their_range_needs() {
+        for (span, width) in [
+            (255i64, 1),
+            (65_535, 2),
+            (u32::MAX as i64, 4),
+            (i64::MAX, 8),
+        ] {
+            // Out of order, so no step is narrower than the range
+            let values: Vec<i64> = (0..1000)
+                .map(|i| -7 + if i % 2 == 0 { span } else { (i * 31) % 200 })
+                .collect();
+            let len = round_trip(&values, &[false; 1000]).unwrap();
+            assert_eq!(len, PACKED_HEAD + 1000 * width, "span {span}");
+        }
+    }
+
+    #[test]
+    fn the_whole_range_in_one_block_keeps_its_values() {
+        let values: Vec<i64> = (0..100)
+            .map(|i| if i % 2 == 0 { i64::MIN } else { i64::MAX })
+            .collect();
+        assert_eq!(
+            round_trip(&values, &[false; 100]),
+            Some(PACKED_HEAD + 100 * 8)
+        );
+        // Too few rows for the head to pay for the null bytes left out
+        assert_eq!(round_trip(&values[..8], &[false; 8]), None);
+    }
+
+    #[test]
+    fn ascending_and_descending_values_keep_their_steps() {
+        let ascending: Vec<i64> = (0..65_536).map(|i| 1_000_000_007 + i).collect();
+        assert_eq!(round_trip(&ascending, &[false; 65_536]), Some(PACKED_HEAD));
+        let descending: Vec<i64> = (0..5000).map(|i| -1_700_000_000_000 - i * 1000).collect();
+        assert_eq!(round_trip(&descending, &[false; 5000]), Some(PACKED_HEAD));
+        let uneven: Vec<i64> = (0..5000i64).map(|i| i * i - 9_000_000).collect();
+        assert_eq!(
+            round_trip(&uneven, &[false; 5000]),
+            Some(PACKED_HEAD + 4999 * 2)
+        );
+    }
+
+    #[test]
+    fn equal_values_take_the_head_alone() {
+        assert_eq!(
+            round_trip(&[42; 65_536], &[false; 65_536]),
+            Some(PACKED_HEAD)
+        );
+    }
+
+    #[test]
+    fn null_cells_read_as_null_and_cost_a_byte_only_among_values() {
+        assert_eq!(round_trip(&[0; 300], &[true; 300]), Some(PACKED_HEAD));
+        let nulls: Vec<bool> = (0..300).map(|i| i % 3 == 0).collect();
+        let values: Vec<i64> = (0..300)
+            .map(|i| if i % 3 == 0 { 0 } else { 5_000 + (i * 7) % 250 })
+            .collect();
+        assert_eq!(round_trip(&values, &nulls), Some(PACKED_HEAD + 300 + 300));
+    }
+
+    #[test]
+    fn text_ids_pack_into_the_bytes_the_dictionary_needs() {
+        let ids: Vec<u32> = (0..2000u32).map(|i| (i * 131) % 300).collect();
+        let nulls = vec![false; 2000];
+        let cells = TypedCells::Dictionary {
+            ids: &ids,
+            nulls: &nulls,
+        };
+        let packed = pack_typed_block(&cells).unwrap();
+        assert_eq!(packed.len(), PACKED_HEAD + 2000 * 2);
+        let mut plain = Vec::new();
+        unpack_block(&packed, 2000, 4, &mut plain).unwrap();
+        assert_eq!(plain, serialize_typed_block(&cells));
+    }
+
+    #[test]
+    fn a_block_whose_length_or_head_is_wrong_is_refused() {
+        let values: Vec<i64> = (0..100).map(|i| (i * 37) % 200).collect();
+        let cells = TypedCells::Int64 {
+            values: &values,
+            nulls: &[false; 100],
+        };
+        let packed = pack_typed_block(&cells).unwrap();
+        let mut out = Vec::new();
+        assert!(unpack_block(&packed, 99, 8, &mut out).is_err());
+        assert!(unpack_block(&packed[..packed.len() - 1], 100, 8, &mut out).is_err());
+        assert!(unpack_block(&packed[..10], 100, 8, &mut out).is_err());
+        for (at, byte) in [(0, 3u8), (1, 2), (2, 9)] {
+            let mut bad = packed.clone();
+            bad[at] = byte;
+            assert!(unpack_block(&bad, 100, 8, &mut out).is_err(), "byte {at}");
+        }
+    }
 }

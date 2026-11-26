@@ -94,7 +94,7 @@ fn seal_chunk(
     rows: &[(i64, Row)],
     volume_dir: &std::path::Path,
     table_name: &str,
-    compress: bool,
+    compress: super::output::BlockFormat,
     unique_sets: &[Vec<usize>],
 ) -> Result<(Arc<FrozenVolume>, std::path::PathBuf, u64)> {
     let volume_id = io::next_volume_id();
@@ -131,10 +131,11 @@ pub fn seal_and_persist_multi(
     rows: &[(i64, Row)],
     volume_dir: &std::path::Path,
     table_name: &str,
-    compress: bool,
+    compress: impl Into<super::output::BlockFormat>,
     target_rows: usize,
     unique_sets: &[Vec<usize>],
 ) -> Result<Vec<(Arc<FrozenVolume>, std::path::PathBuf, u64)>> {
+    let compress = compress.into();
     // Row-group aligned chunk size
     let row_group_size = 65_536usize;
     let chunk_size = if target_rows == 0 {
