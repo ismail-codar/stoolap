@@ -317,6 +317,9 @@ pub struct PersistenceManager {
     /// Whether volumes are written with packed blocks, as configured at
     /// open
     volume_packing: bool,
+    /// Whether volumes are compressed with zstd in place of LZ4, as
+    /// configured at open
+    volume_zstd: bool,
 }
 
 impl PersistenceManager {
@@ -332,6 +335,7 @@ impl PersistenceManager {
                 running: AtomicBool::new(false),
                 volume_compression: config.volume_compression,
                 volume_packing: config.volume_packing,
+                volume_zstd: config.volume_zstd,
             });
         }
 
@@ -357,6 +361,7 @@ impl PersistenceManager {
             running: AtomicBool::new(false),
             volume_compression: config.volume_compression,
             volume_packing: config.volume_packing,
+            volume_zstd: config.volume_zstd,
         };
 
         pm.meta.last_wal_lsn.store(initial_lsn, Ordering::Release);
@@ -374,6 +379,7 @@ impl PersistenceManager {
         crate::storage::volume::output::BlockFormat {
             compress: self.volume_compression,
             pack: self.volume_packing,
+            zstd: self.volume_zstd,
         }
     }
 

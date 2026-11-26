@@ -54,8 +54,63 @@ const SECTION_BLOCKS: u32 = 2;
 
 pub(crate) const CODEC_RAW: u8 = 0;
 pub(crate) const CODEC_LZ4: u8 = 1;
+/// One zstd frame; read and written by a build with the `zstd` feature
+pub(crate) const CODEC_ZSTD: u8 = 2;
 /// LZ4 never expands more than this, so a larger decoded length is a lie
 const LZ4_MAX_RATIO: u64 = 255;
+/// zstd stores 128 KiB of one repeated byte in four, and nothing in fewer
+/// bytes for what they decode to, so a larger decoded length is a lie
+const ZSTD_MAX_RATIO: u64 = 1 << 15;
+
+/// What a build without the `zstd` feature answers to a zstd volume
+#[cfg(not(feature = "zstd"))]
+const NO_ZSTD: &str = "compressed with zstd, which this build leaves out (feature `zstd`)";
+
+/// `bytes` as one zstd frame
+#[cfg(feature = "zstd")]
+pub(crate) fn zstd_compress(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    use ruzstd::encoding::{compress_to_vec, CompressionLevel};
+    Ok(compress_to_vec(bytes, CompressionLevel::Fastest))
+}
+
+#[cfg(not(feature = "zstd"))]
+pub(crate) fn zstd_compress(_bytes: &[u8]) -> io::Result<Vec<u8>> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, NO_ZSTD))
+}
+
+/// Decodes the zstd frame `stored` into `out`, which is as long as the
+/// file says the frame decodes to; a frame of any other length is refused,
+/// one that decodes to more before the rest of it is read
+#[cfg(feature = "zstd")]
+pub(crate) fn zstd_decompress(stored: &[u8], out: &mut [u8]) -> io::Result<()> {
+    use ruzstd::decoding::FrameDecoder;
+    thread_local! {
+        static DECODER: std::cell::RefCell<FrameDecoder> =
+            std::cell::RefCell::new(FrameDecoder::new());
+    }
+    let n = DECODER
+        .with(|d| d.borrow_mut().decode_all(stored, out))
+        .map_err(|e| invalid(format!("zstd: {e}")))?;
+    if n != out.len() {
+        return Err(invalid("zstd decoded length"));
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "zstd"))]
+pub(crate) fn zstd_decompress(_stored: &[u8], _out: &mut [u8]) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, NO_ZSTD))
+}
+
+/// Refuses a zstd section or block where this build cannot read one
+fn readable_codec(codec: u8, what: &str) -> io::Result<()> {
+    #[cfg(not(feature = "zstd"))]
+    if codec == CODEC_ZSTD {
+        return Err(invalid(format!("{what} is {NO_ZSTD}")));
+    }
+    let _ = (codec, what);
+    Ok(())
+}
 
 const CHECKSUM_CRC32C: u8 = 1;
 const LITTLE_ENDIAN: u8 = 1;
@@ -77,12 +132,13 @@ pub(crate) fn header() -> [u8; HEADER_LEN as usize] {
 }
 
 /// The reader version a file of `blocks` asks for: the oldest that reads
-/// every one of them
-pub(crate) fn reader_for(blocks: &[BlockEntry]) -> u32 {
+/// every one of them, and its sections where `newer_sections` says a
+/// reader of plain blocks would not
+pub(crate) fn reader_for(blocks: &[BlockEntry], newer_sections: bool) -> u32 {
     let plain = |b: &BlockEntry| {
         b.encoding == super::format::ENCODING_PLAIN && matches!(b.codec, CODEC_RAW | CODEC_LZ4)
     };
-    if blocks.iter().all(plain) {
+    if !newer_sections && blocks.iter().all(plain) {
         PLAIN_READER
     } else {
         PACKED_READER
@@ -153,18 +209,23 @@ pub(crate) type RawSection = (u32, u8, u64, u64);
 
 /// Writes the sections, the section table and the footer after the
 /// blocks, which end at `pos`; returns the identity of the file written
-/// and where the sections stored raw lie in it
+/// and where the sections stored raw lie in it, and the reader version
+/// the file asks for. A section to compress is written with zstd when
+/// `zstd` and that comes out shorter than LZ4, with LZ4 otherwise
 pub(crate) fn write_tail<W: Write>(
     out: &mut W,
     mut pos: u64,
     root: &Root,
     meta: Vec<V5Section>,
     blocks: &[BlockEntry],
-) -> io::Result<(FileIdentity, Vec<RawSection>)> {
+    zstd: bool,
+) -> io::Result<(FileIdentity, Vec<RawSection>, u32)> {
+    let newer_sections = zstd || meta.iter().any(super::format::needs_packed_reader);
+    let reader = reader_for(blocks, newer_sections);
     let mut root_bytes = Vec::with_capacity(ROOT_LEN);
     root_bytes.extend_from_slice(&(ROOT_LEN as u32).to_le_bytes());
     root_bytes.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    root_bytes.extend_from_slice(&reader_for(blocks).to_le_bytes());
+    root_bytes.extend_from_slice(&reader.to_le_bytes());
     root_bytes.extend_from_slice(&root.cols.to_le_bytes());
     root_bytes.extend_from_slice(&root.groups.to_le_bytes());
     root_bytes.extend_from_slice(&root.group_rows.to_le_bytes());
@@ -208,11 +269,19 @@ pub(crate) fn write_tail<W: Write>(
     sections.extend_from_slice(&(SECTION_ENTRY as u32).to_le_bytes());
     let mut raw = Vec::with_capacity(all.len());
     for s in &all {
-        let packed;
+        let packed: (Vec<u8>, u8);
         let (stored, codec): (&[u8], u8) = if s.compress {
-            packed = lz4_flex::block::compress(&s.bytes);
-            if packed.len() < s.bytes.len() {
-                (&packed, CODEC_LZ4)
+            // zstd where asked and shorter than LZ4, LZ4 otherwise
+            let lz4 = lz4_flex::block::compress(&s.bytes);
+            packed = match zstd {
+                true => match zstd_compress(&s.bytes)? {
+                    z if z.len() < lz4.len() => (z, CODEC_ZSTD),
+                    _ => (lz4, CODEC_LZ4),
+                },
+                false => (lz4, CODEC_LZ4),
+            };
+            if packed.0.len() < s.bytes.len() {
+                (&packed.0, packed.1)
             } else {
                 (&s.bytes, CODEC_RAW)
             }
@@ -250,7 +319,7 @@ pub(crate) fn write_tail<W: Write>(
         nonce: root.nonce,
         table_crc,
     };
-    Ok((identity, raw))
+    Ok((identity, raw, reader))
 }
 
 /// What an open reads of a V5 volume besides the blocks
@@ -377,6 +446,7 @@ pub(crate) fn open(
             return Err(invalid("section outside the file"));
         }
         sections_start = sections_start.min(at);
+        readable_codec(codec, &format!("section {kind}"))?;
         if deferred.contains(&kind) {
             if codec != CODEC_RAW || stored != decoded {
                 return Err(invalid(format!("section {kind} is not stored raw")));
@@ -407,6 +477,13 @@ pub(crate) fn open(
                 if out.len() != decoded {
                     return Err(invalid(format!("section {kind} decoded length")));
                 }
+                out
+            }
+            CODEC_ZSTD => {
+                let limit = stored.saturating_mul(ZSTD_MAX_RATIO);
+                let mut out = vec![0u8; bounded(decoded, limit, "decoded section")?];
+                zstd_decompress(&bytes, &mut out)
+                    .map_err(|e| invalid(format!("section {kind}: {e}")))?;
                 out
             }
             _ => return Err(invalid(format!("section {kind} codec {codec}"))),
@@ -495,9 +572,11 @@ impl Opened {
                 return Err(invalid("block outside the block area"));
             }
             let (codec, encoding) = (e[32], e[33]);
+            readable_codec(codec, "a block")?;
             let dec_limit = match codec {
                 CODEC_RAW if len == dec => len,
                 CODEC_LZ4 if len != dec => len.saturating_mul(LZ4_MAX_RATIO).saturating_add(16),
+                CODEC_ZSTD if len != dec => len.saturating_mul(ZSTD_MAX_RATIO),
                 _ => return Err(invalid(format!("block codec {codec}"))),
             };
             if encoding > super::format::ENCODING_PACKED {
@@ -692,7 +771,7 @@ mod tests {
             nonce: new_nonce(),
         };
         let pos = out.len() as u64;
-        write_tail(&mut out, pos, &root, meta, &[entry]).unwrap();
+        write_tail(&mut out, pos, &root, meta, &[entry], false).unwrap();
         out
     }
 
@@ -779,6 +858,79 @@ mod tests {
             let root = u64_at(&bytes, table + 8 + 8) as usize;
             assert_eq!(u32_at(&bytes, root + 8), reader);
         }
+        let zstd = BlockEntry::new(HEADER_LEN, BLOCK, 9, 0, 0, (CODEC_ZSTD, 0)).unwrap();
+        assert_eq!(reader_for(&[zstd], false), PACKED_READER);
+        assert_eq!(reader_for(&[], true), PACKED_READER);
+        assert_eq!(reader_for(&[], false), PLAIN_READER);
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn a_zstd_frame_decodes_to_the_length_the_file_gives_and_no_other() {
+        let bytes: Vec<u8> = (0..40_000u32).flat_map(|i| (i / 7).to_le_bytes()).collect();
+        let stored = zstd_compress(&bytes).unwrap();
+        assert!(stored.len() < bytes.len() / 2, "{}", stored.len());
+        let mut out = vec![0u8; bytes.len()];
+        zstd_decompress(&stored, &mut out).unwrap();
+        assert_eq!(out, bytes);
+        // A frame of more bytes than the file gives stops at that length
+        let mut short = vec![0u8; bytes.len() - 1];
+        assert!(zstd_decompress(&stored, &mut short).is_err());
+        let mut long = vec![0u8; bytes.len() + 1];
+        assert!(zstd_decompress(&stored, &mut long).is_err());
+        // The decoder is fit for the next frame after one it refused
+        zstd_decompress(&stored, &mut out).unwrap();
+        assert!(zstd_decompress(&stored[..stored.len() / 2], &mut out).is_err());
+        zstd_decompress(&stored, &mut out).unwrap();
+        assert_eq!(out, bytes);
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn a_section_written_with_zstd_reads_back() {
+        let text: Vec<u8> = (0..3000u32)
+            .flat_map(|i| format!("value {}", i % 40).into_bytes())
+            .collect();
+        let mut out = header().to_vec();
+        out.extend_from_slice(BLOCK);
+        let entry = BlockEntry::new(HEADER_LEN, BLOCK, BLOCK.len(), 0, 0, (CODEC_RAW, 0)).unwrap();
+        let root = Root {
+            cols: 1,
+            groups: 1,
+            group_rows: 4,
+            rows: 4,
+            volume_id: 3,
+            nonce: new_nonce(),
+        };
+        let pos = out.len() as u64;
+        let meta = vec![section(5, true, true, text.clone())];
+        write_tail(&mut out, pos, &root, meta, &[entry], true).unwrap();
+        // The header asks for the reader the root does
+        out[HEADER_READER_AT as usize..][..4].copy_from_slice(&PACKED_READER.to_le_bytes());
+        // The section is the table's third entry; byte 32 is its codec
+        let footer = out.len() - FOOTER_LEN as usize;
+        let table = u64_at(&out, footer) as usize;
+        assert_eq!(out[table + 8 + 2 * SECTION_ENTRY + 32], CODEC_ZSTD);
+        let opened = open_bytes(&out, &[5]).unwrap();
+        assert_eq!(opened.meta, vec![(5, 1, text)]);
+    }
+
+    #[cfg(not(feature = "zstd"))]
+    #[test]
+    fn a_zstd_block_or_section_is_refused_by_a_build_without_zstd() {
+        let bytes = file_of(known_meta(), (CODEC_ZSTD, 0));
+        let error = open_bytes(&bytes, &[5, 6]).unwrap().places(1, 1).err();
+        let error = error.unwrap().to_string();
+        assert!(error.contains("zstd"), "{error}");
+        // A section the reader would skip is refused all the same: the
+        // third entry of the table is the first section after the root
+        // and the block table
+        let mut bytes = file(known_meta());
+        edit_table(&mut bytes, |table| {
+            table[8 + 2 * SECTION_ENTRY + 32] = CODEC_ZSTD
+        });
+        let error = open_bytes(&bytes, &[]).err().unwrap().to_string();
+        assert!(error.contains("zstd"), "{error}");
     }
 
     #[test]
@@ -802,7 +954,7 @@ mod tests {
             nonce: new_nonce(),
         };
         let pos = out.len() as u64;
-        write_tail(&mut out, pos, &root, known_meta(), &[]).unwrap();
+        write_tail(&mut out, pos, &root, known_meta(), &[], false).unwrap();
         let opened = open_bytes(&out, &[5, 6]).unwrap();
         let error = opened.places(1, 0).err().unwrap();
         assert!(error.to_string().contains("block table size"), "{error}");
@@ -820,7 +972,7 @@ mod tests {
             nonce: new_nonce(),
         };
         let pos = out.len() as u64;
-        write_tail(&mut out, pos, &root, known_meta(), &[]).unwrap();
+        write_tail(&mut out, pos, &root, known_meta(), &[], false).unwrap();
         let error = open_bytes(&out, &[5, 6]).err().unwrap();
         assert!(error.to_string().contains("block table size"), "{error}");
     }

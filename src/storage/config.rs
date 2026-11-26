@@ -96,6 +96,12 @@ pub struct PersistenceConfig {
     /// Default: true
     pub volume_packing: bool,
 
+    /// Compress cold volume files with zstd in place of LZ4, where
+    /// `volume_compression` is on; only a build with the `zstd` feature
+    /// writes or reads such a file
+    /// Default: false
+    pub volume_zstd: bool,
+
     /// Minimum data size (bytes) before attempting compression
     /// Default: 64
     pub compression_threshold: usize,
@@ -141,6 +147,7 @@ impl Default for PersistenceConfig {
             wal_compression: true,          // Enable WAL compression
             volume_compression: true,       // Enable volume LZ4 compression
             volume_packing: true,           // Pack integer and text id blocks
+            volume_zstd: false,             // LZ4 volumes
             compression_threshold: 64,      // Compress entries >= 64 bytes
             keep_snapshots: 3,              // Keep 3 backup snapshots per table
             checkpoint_on_close: true,      // Seal all data on clean shutdown
@@ -167,6 +174,7 @@ impl PersistenceConfig {
             wal_compression: true,
             volume_compression: true,
             volume_packing: true,
+            volume_zstd: false,
             compression_threshold: 64,
             keep_snapshots: 3,
             checkpoint_on_close: true,
@@ -191,6 +199,7 @@ impl PersistenceConfig {
             wal_compression: true,
             volume_compression: true,
             volume_packing: true,
+            volume_zstd: false,
             compression_threshold: 64,
             keep_snapshots: 3,
             checkpoint_on_close: true,

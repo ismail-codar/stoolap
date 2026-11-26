@@ -55,7 +55,7 @@ jobs:
 
     # Every feature but semantic, whose candle 0.11 needs Rust 1.94 on x86_64
     - name: Check all features but semantic on MSRV
-      run: cargo check --features parallel,wasm,ffi,cli,jemalloc,heap-profile,ann-benchmark,test-failpoints,stress-tests,test-filedb
+      run: cargo check --features parallel,wasm,ffi,cli,jemalloc,heap-profile,ann-benchmark,test-failpoints,stress-tests,test-filedb,zstd
 
   msrv-semantic:
     name: MSRV semantic (1.94)
@@ -97,7 +97,7 @@ jobs:
       env:
         CLIPPY_CONF_DIR: ${{ github.workspace }}/.github/wasm-clippy
       run: >
-        cargo clippy --lib --target wasm32-unknown-unknown --no-default-features --features wasm,ffi
+        cargo clippy --lib --target wasm32-unknown-unknown --no-default-features --features wasm,ffi,zstd
         -- -D clippy::disallowed_methods -D clippy::disallowed_types
 
     - name: Install wasm-pack
@@ -105,7 +105,7 @@ jobs:
 
     - name: Run SQL through the browser build
       run: |
-        wasm-pack build --dev --target nodejs --out-dir target/wasm-smoke --no-pack . -- --no-default-features --features wasm
+        wasm-pack build --dev --target nodejs --out-dir target/wasm-smoke --no-pack . -- --no-default-features --features wasm,zstd
         node .github/wasm-smoke/smoke.cjs target/wasm-smoke
 
   test:
@@ -187,6 +187,11 @@ jobs:
     # Every test, so a new failpoint test runs here without being listed
     - name: Failpoint tests
       run: cargo nextest run -P full --features test-failpoints
+
+    - name: zstd volume tests
+      run: |
+        cargo test --features zstd --lib storage::volume::v5
+        cargo test --features zstd --test persistence volume_format
 
     # The tests that count allocations set a global allocator of their own,
     # so they need the default stoolap-jemalloc off. They are the top-level

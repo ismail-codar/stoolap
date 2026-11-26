@@ -525,6 +525,24 @@ impl Database {
                             }
                         };
                     }
+                    // Volume codec: volume_codec=lz4|zstd
+                    "volume_codec" => {
+                        config.persistence.volume_zstd = match value.to_lowercase().as_str() {
+                            "lz4" => false,
+                            "zstd" if cfg!(feature = "zstd") => true,
+                            "zstd" => {
+                                return Err(Error::invalid_argument(
+                                    "volume_codec=zstd needs a build with the `zstd` feature",
+                                ))
+                            }
+                            _ => {
+                                return Err(Error::invalid_argument(format!(
+                                    "invalid volume_codec: '{}' (lz4 or zstd)",
+                                    value
+                                )))
+                            }
+                        };
+                    }
                     // All compressions (WAL + volume): compression=on|off
                     // Also accepts snapshot_compression for backward compatibility
                     "compression" | "snapshot_compression" => {

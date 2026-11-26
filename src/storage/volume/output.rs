@@ -66,14 +66,19 @@ pub struct BlockFormat {
     /// shrinks; a file with such a block is not read by a build older
     /// than the layout
     pub pack: bool,
+    /// zstd in place of LZ4 where `compress`, and over the file's
+    /// compressed sections; a build without the `zstd` feature neither
+    /// writes nor reads such a file
+    pub zstd: bool,
 }
 
 impl From<bool> for BlockFormat {
-    /// Packed blocks, compressed when `compress`
+    /// Packed blocks, LZ4-compressed when `compress`
     fn from(compress: bool) -> Self {
         Self {
             compress,
             pack: true,
+            zstd: false,
         }
     }
 }
@@ -111,8 +116,18 @@ fn encode_block(
         block.resize(lz4_flex::block::get_maximum_output_size(decoded), 0);
         let n = lz4_flex::block::compress_into(&encoded, block)
             .map_err(|e| Error::internal(format!("LZ4: {e}")))?;
+        block.truncate(n);
+        // zstd where it asks, and where zstd comes out shorter than LZ4:
+        // on blocks packed to their values' width it often does not
+        if format.zstd {
+            let stored = super::v5::zstd_compress(&encoded)
+                .map_err(|e| io_error("failed to compress a volume block", e))?;
+            if stored.len() < n && stored.len() < decoded {
+                *block = stored;
+                return Ok((decoded, (super::v5::CODEC_ZSTD, encoding)));
+            }
+        }
         if n < decoded {
-            block.truncate(n);
             return Ok((decoded, (CODEC_LZ4, encoding)));
         }
     }
@@ -691,9 +706,15 @@ impl VolumeFileWriter {
             builder.finish_streamed(self.group_rows.unwrap_or(ROW_GROUP_SIZE))?;
         let dictionaries: Vec<&[crate::common::SmartString]> =
             dict_tables.iter().map(Vec::as_slice).collect();
-        let sections =
-            super::format::v5_metadata_sections(&meta, &fed_blooms, &kinds, &dictionaries)
-                .map_err(|e| io_error("V5 metadata", e))?;
+        let format = self.encoder.format;
+        let sections = super::format::v5_metadata_sections(
+            &meta,
+            &fed_blooms,
+            &kinds,
+            &dictionaries,
+            format.pack,
+        )
+        .map_err(|e| io_error("V5 metadata", e))?;
         drop(fed_blooms);
 
         let col_count = self.index.len();
@@ -714,9 +735,15 @@ impl VolumeFileWriter {
             volume_id: self.volume_id,
             nonce: super::v5::new_nonce(),
         };
-        let (identity, raw_sections) =
-            super::v5::write_tail(&mut blocks, self.block_pos, &root, sections, &self.entries)
-                .map_err(|e| io_error("failed to write volume file", e))?;
+        let (identity, raw_sections, reader) = super::v5::write_tail(
+            &mut blocks,
+            self.block_pos,
+            &root,
+            sections,
+            &self.entries,
+            format.zstd,
+        )
+        .map_err(|e| io_error("failed to write volume file", e))?;
         let _ = meta.file_identity.set(identity);
         {
             let mut file = blocks
@@ -724,8 +751,7 @@ impl VolumeFileWriter {
                 .map_err(|e| io_error("failed to flush volume file", e.into_error()))?;
             // The header was written before any block was: it names the
             // reader the blocks turned out to need
-            let reader = super::v5::reader_for(&self.entries);
-            if reader != super::v5::reader_for(&[]) {
+            if reader != super::v5::reader_for(&[], false) {
                 use std::io::{Seek, SeekFrom};
                 file.seek(SeekFrom::Start(super::v5::HEADER_READER_AT))
                     .and_then(|_| file.write_all(&reader.to_le_bytes()))

@@ -1355,7 +1355,7 @@ pub(crate) fn serialize_volume_metadata(vol: &FrozenVolume) -> io::Result<Vec<u8
 #[cfg(test)]
 pub(crate) fn v5_volume_sections(vol: &FrozenVolume) -> io::Result<Vec<V5Section>> {
     let (kinds, dictionaries) = column_kinds(vol)?;
-    v5_metadata_sections(&vol.meta, &vol.blooms, &kinds, &dictionaries)
+    v5_metadata_sections(&vol.meta, &vol.blooms, &kinds, &dictionaries, true)
 }
 
 /// Every column's (storage type tag, extension type tag), and the text
@@ -1825,6 +1825,11 @@ pub(crate) const V5_LOCATOR: u32 = 11;
 const V5_COLUMN_ENTRY: usize = 16;
 /// Group entries: first row u64, rows u32, reserved u32
 const V5_GROUP_ENTRY: usize = 16;
+/// Dictionary: the count, each string's end in the text as u32, the text
+const DICT_ENDS: u8 = 1;
+/// Dictionary: the count, each string's length as a LEB128 varint, the
+/// text; a file with it asks for the reader of packed blocks
+const DICT_LENGTHS: u8 = 2;
 /// Every row id as i64
 const ROW_IDS_RAW: u8 = 1;
 /// Ascending ids with no gap: the first and the count
@@ -1869,13 +1874,21 @@ fn dense_integers(zone: Option<&ZoneMap>) -> bool {
     }
 }
 
+/// Whether a reader of plain blocks lacks the encoding of section `s`
+pub(crate) fn needs_packed_reader(s: &V5Section) -> bool {
+    s.kind == V5_DICT && s.encoding == DICT_LENGTHS
+}
+
 /// The metadata of a volume as V5 sections, from the same parts the V4
-/// metadata is written from
+/// metadata is written from; the dictionary lists its strings' lengths
+/// where `lengths`, which a reader of plain blocks does not read, and
+/// their ends otherwise
 pub(crate) fn v5_metadata_sections(
     meta: &super::writer::VolumeMeta,
     blooms: &super::writer::VolumeBlooms,
     kinds: &[(u8, u8)],
     dictionaries: &[&[SmartString]],
+    lengths: bool,
 ) -> io::Result<Vec<V5Section>> {
     let col_count = kinds.len();
     let section = |kind, required, encoding, compress, bytes| V5Section {
@@ -1944,20 +1957,34 @@ pub(crate) fn v5_metadata_sections(
             .flat_map(|d| d.iter())
             .map(|s| s.len())
             .sum();
+        if u32::try_from(text).is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "V5 dictionary over 4 GiB",
+            ));
+        }
         let mut dict = Vec::with_capacity(4 + strings * 4 + text);
         dict.extend_from_slice(&(strings as u32).to_le_bytes());
-        let mut end = 0u64;
+        let mut end = 0u32;
         for s in dictionaries.iter().flat_map(|d| d.iter()) {
-            end += s.len() as u64;
-            let end = u32::try_from(end).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, "V5 dictionary over 4 GiB")
-            })?;
-            dict.extend_from_slice(&end.to_le_bytes());
+            // Lengths compress where ends do not: a column of ids of one
+            // width is one repeated byte
+            match lengths {
+                true => push_varint(&mut dict, s.len() as u64),
+                false => {
+                    end += s.len() as u32;
+                    dict.extend_from_slice(&end.to_le_bytes());
+                }
+            }
         }
         for s in dictionaries.iter().flat_map(|d| d.iter()) {
             dict.extend_from_slice(s.as_bytes());
         }
-        sections.push(section(V5_DICT, true, 1, true, dict));
+        let encoding = match lengths {
+            true => DICT_LENGTHS,
+            false => DICT_ENDS,
+        };
+        sections.push(section(V5_DICT, true, encoding, true, dict));
     }
 
     let ids = &meta.row_ids;
@@ -2337,6 +2364,30 @@ pub(crate) fn v5_metadata_from_sections(
     })
 }
 
+fn push_varint(out: &mut Vec<u8>, mut n: u64) {
+    while n >= 0x80 {
+        out.push((n as u8 & 0x7f) | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+/// The LEB128 varint at `*pos`, of at most five bytes as a u32 takes
+fn read_varint_u32(data: &[u8], pos: &mut usize) -> io::Result<u32> {
+    let mut n = 0u64;
+    for shift in (0..35).step_by(7) {
+        let byte = *data
+            .get(*pos)
+            .ok_or_else(|| invalid("dictionary lengths"))?;
+        *pos += 1;
+        n |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return u32::try_from(n).map_err(|_| invalid("dictionary length"));
+        }
+    }
+    Err(invalid("dictionary length"))
+}
+
 /// A V5 dictionary section's entries, checked: `strings` ends, ascending,
 /// each on a character boundary of the text after them
 fn v5_dictionary(
@@ -2344,12 +2395,7 @@ fn v5_dictionary(
     mut data: Vec<u8>,
     strings: usize,
 ) -> io::Result<super::writer::SharedDict> {
-    if enc != 1 || data.len() < 4 || u32_at(&data, 0) as usize != strings {
-        return Err(invalid("dictionary"));
-    }
-    check_metadata_count(&data, 4, strings, 4)?;
-    let head = 4 + strings * 4;
-    let ends: Box<[u32]> = (0..strings).map(|i| u32_at(&data, 4 + i * 4)).collect();
+    let (ends, head) = dictionary_ends(enc, &data, strings)?;
     data.drain(..head);
     let text = String::from_utf8(data).map_err(|_| invalid("dictionary text"))?;
     let mut start = 0usize;
@@ -2364,6 +2410,40 @@ fn v5_dictionary(
         return Err(invalid("dictionary trailing text"));
     }
     Ok(super::writer::SharedDict::text(ends, text))
+}
+
+/// A dictionary section's `strings` ends in its text, in encoding `enc`,
+/// and where the text begins
+fn dictionary_ends(enc: u8, data: &[u8], strings: usize) -> io::Result<(Box<[u32]>, usize)> {
+    if data.len() < 4 || u32_at(data, 0) as usize != strings {
+        return Err(invalid("dictionary"));
+    }
+    Ok(match enc {
+        DICT_ENDS => {
+            check_metadata_count(data, 4, strings, 4)?;
+            let ends = (0..strings).map(|i| u32_at(data, 4 + i * 4)).collect();
+            (ends, 4 + strings * 4)
+        }
+        DICT_LENGTHS => {
+            // Each length takes a byte at least: a count the bytes cannot
+            // hold is refused before anything is reserved for it
+            if strings > data.len() - 4 {
+                return Err(invalid("dictionary count"));
+            }
+            let mut pos = 4;
+            let mut end = 0u32;
+            let mut ends = Vec::with_capacity(strings);
+            for _ in 0..strings {
+                let len = read_varint_u32(data, &mut pos)?;
+                end = end
+                    .checked_add(len)
+                    .ok_or_else(|| invalid("dictionary bounds"))?;
+                ends.push(end);
+            }
+            (ends.into(), pos)
+        }
+        _ => return Err(invalid("dictionary")),
+    })
 }
 
 /// Where each column's words lie in a V5 bloom section of `len` bytes at
@@ -2537,5 +2617,74 @@ mod packed_tests {
             bad[at] = byte;
             assert!(unpack_block(&bad, 100, 8, &mut out).is_err(), "byte {at}");
         }
+    }
+}
+
+#[cfg(test)]
+mod dictionary_tests {
+    use super::*;
+
+    /// The dictionary section of `strings` in encoding `enc`, as the
+    /// writer lays it out
+    fn section_of(strings: &[&str], enc: u8) -> Vec<u8> {
+        let mut out = (strings.len() as u32).to_le_bytes().to_vec();
+        let mut end = 0u32;
+        for s in strings {
+            end += s.len() as u32;
+            match enc {
+                DICT_LENGTHS => push_varint(&mut out, s.len() as u64),
+                _ => out.extend_from_slice(&end.to_le_bytes()),
+            }
+        }
+        out.extend(strings.iter().flat_map(|s| s.bytes()));
+        out
+    }
+
+    #[test]
+    fn lengths_and_ends_give_the_same_entries() {
+        let long = "x".repeat(300);
+        let strings = ["", "a", "ünï", &long, "3ahOxTCrjCmPc4CJ1u0bqW"];
+        let (ends, head) = dictionary_ends(DICT_ENDS, &section_of(&strings, DICT_ENDS), 5).unwrap();
+        let lengths = section_of(&strings, DICT_LENGTHS);
+        let (from_lengths, text_at) = dictionary_ends(DICT_LENGTHS, &lengths, 5).unwrap();
+        assert_eq!(from_lengths, ends);
+        // 300 takes two varint bytes, the others one
+        assert_eq!((head, text_at), (4 + 5 * 4, 4 + 6));
+        assert!(v5_dictionary(DICT_LENGTHS, lengths, 5).is_ok());
+    }
+
+    #[test]
+    fn a_damaged_list_of_lengths_is_refused() {
+        let good = section_of(&["ab", "cd"], DICT_LENGTHS);
+        // A count other than the column directory's
+        assert!(dictionary_ends(DICT_LENGTHS, &good, 3).is_err());
+        // A count more than the bytes can list, refused before reserving
+        let mut many = good.clone();
+        many[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(dictionary_ends(DICT_LENGTHS, &many, u32::MAX as usize).is_err());
+        // A varint cut short, one of more than five bytes, a length past
+        // u32, and lengths whose sum passes u32
+        for (count, lengths) in [
+            (1, vec![0x80]),
+            (1, vec![0x80, 0x80, 0x80, 0x80, 0x80, 0x01]),
+            (1, vec![0xff, 0xff, 0xff, 0xff, 0x7f]),
+            (2, vec![0xff, 0xff, 0xff, 0xff, 0x0f, 0x01]),
+        ] {
+            let mut bad = (count as u32).to_le_bytes().to_vec();
+            bad.extend_from_slice(&lengths);
+            assert!(
+                dictionary_ends(DICT_LENGTHS, &bad, count).is_err(),
+                "{lengths:?}"
+            );
+        }
+        // Lengths past the text, and text left over
+        for strings in [&["abc"][..], &["a"][..]] {
+            let mut bad = section_of(strings, DICT_LENGTHS);
+            bad.truncate(4 + 1);
+            bad.extend_from_slice(b"ab");
+            assert!(v5_dictionary(DICT_LENGTHS, bad, 1).is_err());
+        }
+        // An encoding no writer uses
+        assert!(dictionary_ends(3, &good, 2).is_err());
     }
 }

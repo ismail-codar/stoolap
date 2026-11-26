@@ -102,6 +102,6 @@ fn the_same_rows_seal_to_the_same_sizes() {
 
 /// The budgets, in bytes, a little above what the table takes today
 const BLOOM_BUDGET: u64 = 36_000;
-const DICTIONARY_BUDGET: u64 = 126_000;
+const DICTIONARY_BUDGET: u64 = 66_000;
 const BLOCK_BUDGET: u64 = 265_000;
 const REST_BUDGET: u64 = 8_000;

@@ -65,6 +65,7 @@ sha2 = "0.10"
 
 # Compression
 lz4_flex = "0.13"
+ruzstd = { version = "0.9", optional = true, default-features = false, features = ["std"] }
 
 # Test support
 tempfile = { version = "3.9", optional = true }
@@ -120,6 +121,7 @@ sqllogictest = "0.29"
 [features]
 default = ["cli", "parallel", "jemalloc"]
 parallel = ["dep:rayon"]
+zstd = ["dep:ruzstd"]  # Reads and writes volumes compressed with zstd
 wasm = []  # Excludes parallel + persistence; for wasm32 builds
 ffi = []   # C FFI layer - enables extern "C" functions for language bindings
 cli = ["clap", "rustyline", "comfy-table", "dirs"]

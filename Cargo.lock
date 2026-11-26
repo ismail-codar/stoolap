@@ -3199,6 +3199,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
+
+[[package]]
 name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3519,6 +3525,7 @@ dependencies = [
  "regex",
  "roaring",
  "rustyline",
+ "ruzstd",
  "serde",
  "serde_json",
  "sha1",

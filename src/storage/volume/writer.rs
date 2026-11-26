@@ -1417,6 +1417,10 @@ impl CompressedBlockStore {
             super::v5::CODEC_LZ4 => {
                 lz4_flex::decompress_into(block, out).map_err(|e| corrupt(&e))?
             }
+            super::v5::CODEC_ZSTD => {
+                super::v5::zstd_decompress(block, out).map_err(|e| corrupt(&e))?;
+                out.len()
+            }
             other => return Err(corrupt(&format!("codec {other}"))),
         };
         if decoded_len != out.len() {

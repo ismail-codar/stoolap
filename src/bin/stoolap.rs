@@ -66,6 +66,8 @@ PERSISTENCE DSN PARAMETERS:\n\
   compression=on|off          WAL + volume LZ4 compression (default: on)\n\
   wal_compression=on|off      WAL compression only (default: on)\n\
   volume_compression=on|off   Volume LZ4 compression only (default: on)\n\
+  volume_codec=lz4|zstd       Volume compression codec (default: lz4);\n\
+                              zstd needs a build with the zstd feature\n\
   volume_encoding=packed|plain  Volume block layout (default: packed);\n\
     plain keeps files readable by older builds\n\
   keep_snapshots=COUNT        Backup snapshots per table (default: 3)\n\
