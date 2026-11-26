@@ -27,6 +27,7 @@ mod durability_test;
 mod failpoint_io_test;
 mod file_lock_integration_test;
 mod index_replay_test;
+mod inline_checkpoint_test;
 mod migration_v037_test;
 mod new_table_index_replay_test;
 mod open_session_test;

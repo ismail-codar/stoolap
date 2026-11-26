@@ -1063,6 +1063,13 @@ impl Database {
         &self.inner.shared.engine
     }
 
+    /// Makes every commit that returned durable. With `sync_mode=normal`
+    /// on a browser's storage the log is synced only at schema changes,
+    /// checkpoints and close; this is the call that syncs it in between
+    pub fn flush(&self) -> Result<()> {
+        self.inner.shared.engine.sync_wal()
+    }
+
     /// Close the database connection
     ///
     /// This removes the database from the global registry and closes the engine,

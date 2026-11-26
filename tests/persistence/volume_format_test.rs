@@ -212,6 +212,7 @@ fn test_plain_and_packed_volumes_of_one_table_answer_together() {
 }
 
 /// The codecs of a volume file's blocks, one of each it has, in order
+#[cfg(feature = "zstd")]
 fn block_codecs(path: &std::path::Path) -> Vec<u8> {
     let bytes = std::fs::read(path).unwrap();
     let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;

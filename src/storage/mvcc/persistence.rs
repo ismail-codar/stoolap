@@ -402,6 +402,15 @@ impl PersistenceManager {
         Ok(())
     }
 
+    /// Writes and syncs every WAL record appended so far, so each commit
+    /// that returned survives a crash
+    pub fn sync_wal(&self) -> Result<()> {
+        match &self.wal {
+            Some(wal) if self.is_enabled() => wal.sync(),
+            _ => Ok(()),
+        }
+    }
+
     /// Stop persistence operations
     pub fn stop(&self) -> Result<()> {
         if !self.is_enabled() {

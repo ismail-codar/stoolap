@@ -1276,6 +1276,14 @@ impl WALManager {
                 DEFAULT_WAL_MAX_SIZE,
             )
         };
+        // On a mounted backend, a browser's storage among them, a flush is
+        // the costly step a commit waits on; Normal flushes the log there
+        // only at DDL, checkpoint, close and an explicit flush
+        let sync_interval = if crate::storage::fs::is_mounted(&path) {
+            i64::MAX
+        } else {
+            sync_interval
+        };
 
         // Get initial file position if we have an existing WAL file
         let initial_file_position = if let Some(ref file) = wal_file {

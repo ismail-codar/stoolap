@@ -247,6 +247,10 @@ pub trait TransactionEngineOperations: Send + Sync {
         let _ = hold;
     }
 
+    /// Runs the seal a commit asked for when no cleanup thread will: called
+    /// after a commit is visible and every fence it held is let go
+    fn seal_inline_if_requested(&self) {}
+
     /// Discard later DML across all touched tables, including cold claims.
     fn rollback_dml_after(&self, txn_id: i64, timestamp: i64);
 
@@ -731,7 +735,11 @@ impl Transaction for MvccTransaction {
 
         // Mark as committed
         self.state = TransactionState::Committed;
+        let ops = self.engine_operations.clone();
         self.cleanup();
+        if let Some(ops) = ops {
+            ops.seal_inline_if_requested();
+        }
 
         Ok(())
     }

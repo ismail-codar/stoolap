@@ -1146,6 +1146,12 @@ struct HotLimits {
     seal_worker: AtomicBool,
     admission: (Mutex<()>, Condvar),
     admission_waits: AtomicU64,
+    /// The engine a commit seals through when no cleanup thread runs
+    inline_sealer: OnceLock<std::sync::Weak<MVCCEngine>>,
+    /// Requests to let pass before the next inline seal, after one failed
+    inline_skip: AtomicU64,
+    /// Inline seals that failed in a row
+    inline_failures: AtomicU64,
 }
 
 impl HotLimits {
@@ -1157,6 +1163,9 @@ impl HotLimits {
             seal_worker: AtomicBool::new(false),
             admission: (Mutex::new(()), Condvar::new()),
             admission_waits: AtomicU64::new(0),
+            inline_sealer: OnceLock::new(),
+            inline_skip: AtomicU64::new(0),
+            inline_failures: AtomicU64::new(0),
         }
     }
 }
@@ -1723,6 +1732,9 @@ impl MVCCEngine {
         if cleanup_handle.is_some() {
             return;
         }
+        // Without the thread, which cleanup off or wasm32 leaves out, the
+        // commit that asks for a seal runs it
+        let _ = self.hot_limits.inline_sealer.set(Arc::downgrade(self));
         let config = self.config.read();
         if !config.cleanup.enabled {
             return;
@@ -7413,6 +7425,28 @@ impl MVCCEngine {
         self.run_compaction_guarded()
     }
 
+    /// Makes every commit that returned durable: the WAL written and synced
+    /// up to its end. A no-op without persistence
+    pub fn sync_wal(&self) -> Result<()> {
+        match &*self.persistence {
+            Some(pm) => pm.sync_wal(),
+            None => Ok(()),
+        }
+    }
+
+    /// The seal a commit asked for, run on the committing thread where no
+    /// cleanup thread runs one: hot rows into volumes, the WAL truncated
+    /// behind them, and the volumes compacted. Inside a DDL statement it
+    /// waits for a later commit
+    fn seal_inline(&self) -> Result<bool> {
+        if self.ddl.serial.is_owned_by_current_thread() || self.closing.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        self.checkpoint_cycle_inner(false)?;
+        self.compact_after_checkpoint_forced()?;
+        Ok(true)
+    }
+
     /// Re-record all DDL entries to WAL after checkpoint.
     ///
     /// After WAL truncation, any CreateTable/CreateIndex/CreateView entries before
@@ -11459,6 +11493,42 @@ impl TransactionEngineOperations for EngineOperations {
             self.hot_limits
                 .seal_requested
                 .store(true, Ordering::Release);
+        }
+    }
+
+    fn seal_inline_if_requested(&self) {
+        let limits = &self.hot_limits;
+        if limits.seal_worker.load(Ordering::Acquire)
+            || !limits.seal_requested.load(Ordering::Acquire)
+            || !self.open.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let Some(engine) = limits.inline_sealer.get().and_then(|e| e.upgrade()) else {
+            return;
+        };
+        // After a failure, the requests that follow pass until the backoff
+        // runs out, so a full disk costs every commit no seal attempt
+        if limits
+            .inline_skip
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return;
+        }
+        if !limits.seal_requested.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        match engine.seal_inline() {
+            Ok(true) => limits.inline_failures.store(0, Ordering::Relaxed),
+            Ok(false) => limits.seal_requested.store(true, Ordering::Release),
+            // The commit stands: its rows are in the WAL, and the next
+            // explicit checkpoint gives the error
+            Err(_) => {
+                let failures = limits.inline_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                let skip = 1u64 << failures.min(12);
+                limits.inline_skip.store(skip, Ordering::Release);
+            }
         }
     }
 
