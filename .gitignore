@@ -25,6 +25,10 @@ Thumbs.db
 # Runtime database lock/WAL artifacts
 db.lock/
 
+# The OPFS demo's data and browser build, which its README makes
+/examples/opfs-demo/data/
+/examples/opfs-demo/pkg/
+
 # Coverage
 coverage.txt
 *.profraw

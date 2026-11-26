@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Stoolap OPFS demo</title>
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+    body { margin: 0 auto; max-width: 1100px; padding: 16px; }
+    textarea { width: 100%; box-sizing: border-box; height: 10em; font-family: ui-monospace, monospace; }
+    .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0; }
+    select { max-width: 100%; }
+    table { border-collapse: collapse; font-size: 13px; }
+    th, td { border: 1px solid #8884; padding: 2px 6px; text-align: left; vertical-align: top; }
+    #result { overflow-x: auto; }
+    #stats, #persist { color: #888; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <h1>Stoolap: tarayicida IFC veritabani (OPFS)</h1>
+  <p id="persist"></p>
+  <div class="bar">
+    <button id="import">Ice aktar</button>
+    <button id="write">Ornek yazma</button>
+    <button id="reset">Sifirla</button>
+    <span id="status">Yukleniyor...</span>
+  </div>
+  <div class="bar">
+    <select id="queries"></select>
+    <button id="run">Calistir</button>
+  </div>
+  <textarea id="sql" spellcheck="false"></textarea>
+  <p id="stats"></p>
+  <div id="result"></div>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>
