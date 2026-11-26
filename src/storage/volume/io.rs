@@ -1422,6 +1422,60 @@ mod tests {
     }
 
     #[test]
+    fn row_ids_with_gaps_are_stored_as_steps_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let gapped: Vec<i64> = (0..10_000).map(|i| i * 3 + i64::from(i % 7 == 0)).collect();
+        let extremes = vec![i64::MIN, i64::MIN + 1, -5, 0, 9, i64::MAX - 1, i64::MAX];
+        for (n, ids) in [gapped, extremes].iter().enumerate() {
+            let vol = id_volume(ids);
+            let sections = super::super::format::v5_volume_sections(&vol).unwrap();
+            let row_ids = sections
+                .iter()
+                .find(|s| s.kind == super::super::format::V5_ROW_IDS)
+                .unwrap();
+            // A step a byte or two long for each id, not eight
+            assert!(row_ids.bytes.len() < 8 + ids.len() * 3 || ids.len() < 100);
+            assert!(super::super::format::needs_packed_reader(row_ids));
+            let path = write_volume_to_disk(dir.path(), "t", n as u64 + 1, &vol).unwrap();
+            let loaded = read_volume_from_disk(&path).unwrap();
+            assert_eq!(loaded.meta.row_ids.iter().collect::<Vec<_>>(), *ids);
+        }
+    }
+
+    #[test]
+    fn row_id_steps_the_bytes_do_not_hold_are_refused() {
+        let vol = id_volume(&[1, 5, 9, 200]);
+        let sections = super::super::format::v5_volume_sections(&vol).unwrap();
+        let broken = |edit: &dyn Fn(&mut Vec<u8>)| {
+            let mut sections: Vec<(u32, u8, Vec<u8>)> = sections
+                .iter()
+                .map(|s| {
+                    let mut bytes = s.bytes.clone();
+                    if s.kind == super::super::format::V5_ROW_IDS {
+                        edit(&mut bytes);
+                    }
+                    (s.kind, s.encoding, bytes)
+                })
+                .collect();
+            super::super::format::v5_metadata_from_sections(&mut sections, &root_of(&vol, 4))
+                .err()
+                .map(|e| e.to_string())
+        };
+        assert!(broken(&|_| {}).is_none());
+        // A step cut short, a byte past the last step, a count past the
+        // bytes, and a varint longer than a u64
+        assert!(broken(&|b| b.truncate(b.len() - 1)).is_some());
+        assert!(broken(&|b| b.push(0)).is_some());
+        assert!(broken(&|b| b[0..8].copy_from_slice(&(1u64 << 40).to_le_bytes())).is_some());
+        assert!(broken(&|b| {
+            b.truncate(8 + 3);
+            b.extend_from_slice(&[0xff; 10]);
+            b.push(0);
+        })
+        .is_some());
+    }
+
+    #[test]
     fn row_ids_that_end_at_the_largest_key_read_back() {
         let dir = tempfile::tempdir().unwrap();
         for (n, ids) in [vec![i64::MAX], vec![i64::MAX - 2, i64::MAX - 1, i64::MAX]]

@@ -66,8 +66,19 @@ const ZSTD_MAX_RATIO: u64 = 1 << 15;
 #[cfg(not(feature = "zstd"))]
 const NO_ZSTD: &str = "compressed with zstd, which this build leaves out (feature `zstd`)";
 
+/// The libzstd level a native build writes at: on IFC data it stores a
+/// fifth less than level 3, and level 19 a further tenth at half the speed
+#[cfg(all(feature = "zstd", not(target_arch = "wasm32")))]
+const ZSTD_LEVEL: i32 = 9;
+
 /// `bytes` as one zstd frame
-#[cfg(feature = "zstd")]
+#[cfg(all(feature = "zstd", not(target_arch = "wasm32")))]
+pub(crate) fn zstd_compress(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    zstd::bulk::compress(bytes, ZSTD_LEVEL)
+}
+
+/// `bytes` as one zstd frame; ruzstd's encoder has its fastest level only
+#[cfg(all(feature = "zstd", target_arch = "wasm32"))]
 pub(crate) fn zstd_compress(bytes: &[u8]) -> io::Result<Vec<u8>> {
     use ruzstd::encoding::{compress_to_vec, CompressionLevel};
     Ok(compress_to_vec(bytes, CompressionLevel::Fastest))

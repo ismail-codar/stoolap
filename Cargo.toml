@@ -103,6 +103,11 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 
+# libzstd writes volumes natively at the levels ruzstd's encoder lacks; a
+# browser build writes and reads with ruzstd alone
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+zstd = { version = "0.13", optional = true, default-features = false }
+
 # WASM dependencies
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "0.2"
@@ -134,7 +139,7 @@ sqllogictest = "0.29"
 [features]
 default = ["cli", "parallel", "jemalloc"]
 parallel = ["dep:rayon"]
-zstd = ["dep:ruzstd"]  # Reads and writes volumes compressed with zstd
+zstd = ["dep:ruzstd", "dep:zstd"]  # Reads and writes volumes compressed with zstd
 wasm = []  # Browser bindings for wasm32 builds; files persist only through OPFS
 ffi = []   # C FFI layer - enables extern "C" functions for language bindings
 cli = ["clap", "rustyline", "comfy-table", "dirs"]

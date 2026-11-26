@@ -101,7 +101,7 @@ fn encode_block(
     block: &mut Vec<u8>,
 ) -> Result<(usize, (u8, u8))> {
     use super::format::{ENCODING_PACKED, ENCODING_PLAIN};
-    use super::v5::{CODEC_LZ4, CODEC_RAW};
+    use super::v5::CODEC_RAW;
     let packed = match format.pack {
         true => super::format::pack_typed_block(cells),
         false => None,
@@ -110,29 +110,58 @@ fn encode_block(
         Some(packed) => (packed, ENCODING_PACKED),
         None => (serialize_typed_block(cells), ENCODING_PLAIN),
     };
-    let decoded = encoded.len();
-    if format.compress {
-        block.clear();
-        block.resize(lz4_flex::block::get_maximum_output_size(decoded), 0);
-        let n = lz4_flex::block::compress_into(&encoded, block)
-            .map_err(|e| Error::internal(format!("LZ4: {e}")))?;
-        block.truncate(n);
-        // zstd where it asks, and where zstd comes out shorter than LZ4:
-        // on blocks packed to their values' width it often does not
-        if format.zstd {
-            let stored = super::v5::zstd_compress(&encoded)
-                .map_err(|e| io_error("failed to compress a volume block", e))?;
-            if stored.len() < n && stored.len() < decoded {
-                *block = stored;
-                return Ok((decoded, (super::v5::CODEC_ZSTD, encoding)));
-            }
-        }
-        if n < decoded {
-            return Ok((decoded, (CODEC_LZ4, encoding)));
+    if !format.compress {
+        let decoded = encoded.len();
+        *block = encoded;
+        return Ok((decoded, (CODEC_RAW, encoding)));
+    }
+    let (decoded, codec) = compress_block(encoded, format, block)?;
+    // Steps a block packs wider than its values can still compress
+    // shorter: ids of new strings step by one but for a repeat here and
+    // there. The codec decides which layout keeps
+    if encoding == ENCODING_PACKED
+        && let Some(stepped) = super::format::pack_typed_block_stepped(cells)
+    {
+        let mut other = Vec::new();
+        let (other_decoded, other_codec) = compress_block(stepped, format, &mut other)?;
+        if other_codec != CODEC_RAW && other.len() < block.len() {
+            *block = other;
+            return Ok((other_decoded, (other_codec, encoding)));
         }
     }
+    Ok((decoded, (codec, encoding)))
+}
+
+/// `encoded` into `block`, compressed with LZ4, or with zstd where the
+/// format asks and zstd comes out shorter, or as it is where neither
+/// shrinks it; returns its length and the codec
+fn compress_block(
+    encoded: Vec<u8>,
+    format: BlockFormat,
+    block: &mut Vec<u8>,
+) -> Result<(usize, u8)> {
+    use super::v5::{CODEC_LZ4, CODEC_RAW};
+    let decoded = encoded.len();
+    block.clear();
+    block.resize(lz4_flex::block::get_maximum_output_size(decoded), 0);
+    let n = lz4_flex::block::compress_into(&encoded, block)
+        .map_err(|e| Error::internal(format!("LZ4: {e}")))?;
+    block.truncate(n);
+    // zstd where it asks, and where zstd comes out shorter than LZ4: on
+    // blocks packed to their values' width it often does not
+    if format.zstd {
+        let stored = super::v5::zstd_compress(&encoded)
+            .map_err(|e| io_error("failed to compress a volume block", e))?;
+        if stored.len() < n && stored.len() < decoded {
+            *block = stored;
+            return Ok((decoded, super::v5::CODEC_ZSTD));
+        }
+    }
+    if n < decoded {
+        return Ok((decoded, CODEC_LZ4));
+    }
     *block = encoded;
-    Ok((decoded, (CODEC_RAW, encoding)))
+    Ok((decoded, CODEC_RAW))
 }
 
 /// One row group's cells and, once encoded, its blocks by column

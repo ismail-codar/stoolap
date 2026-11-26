@@ -571,17 +571,36 @@ fn bytes_for(range: u64) -> usize {
 /// from the value before it, in the fewest whole bytes that hold the
 /// widest; the null bytes only when some cells are NULL and some are not
 pub(crate) fn pack_typed_block(cells: &super::writer::TypedCells<'_>) -> Option<Vec<u8>> {
+    pack_typed_block_as(cells, false)
+}
+
+/// The block packed as steps from each value to the next even where its
+/// values span fewer bytes than its steps do; None where the packed block
+/// already takes steps or cannot. A codec shrinks such steps where they
+/// are mostly alike, as text ids of mostly new strings are
+pub(crate) fn pack_typed_block_stepped(cells: &super::writer::TypedCells<'_>) -> Option<Vec<u8>> {
+    pack_typed_block_as(cells, true)
+}
+
+fn pack_typed_block_as(cells: &super::writer::TypedCells<'_>, steps: bool) -> Option<Vec<u8>> {
     use super::writer::TypedCells;
     match cells {
         TypedCells::Int64 { values, nulls } | TypedCells::TimestampNanos { values, nulls } => {
-            pack_integers(nulls, 8, |i| values[i])
+            pack_integers(nulls, 8, steps, |i| values[i])
         }
-        TypedCells::Dictionary { ids, nulls } => pack_integers(nulls, 4, |i| i64::from(ids[i])),
+        TypedCells::Dictionary { ids, nulls } => {
+            pack_integers(nulls, 4, steps, |i| i64::from(ids[i]))
+        }
         _ => None,
     }
 }
 
-fn pack_integers(nulls: &[bool], plain_width: usize, at: impl Fn(usize) -> i64) -> Option<Vec<u8>> {
+fn pack_integers(
+    nulls: &[bool],
+    plain_width: usize,
+    steps: bool,
+    at: impl Fn(usize) -> i64,
+) -> Option<Vec<u8>> {
     let rows = nulls.len();
     let null_count = nulls.iter().filter(|&&null| null).count();
     if rows == 0 {
@@ -618,11 +637,17 @@ fn pack_integers(nulls: &[bool], plain_width: usize, at: impl Fn(usize) -> i64) 
             let base = i64::try_from(least_step).ok()?;
             Some((bytes_for(range), base))
         })
-        .flatten()
-        .filter(|&(step_width, _)| step_width < width);
+        .flatten();
     let (delta, width, count, second) = match stepped {
-        Some((step_width, base)) => (1u8, step_width, rows - 1, base),
-        None => (0u8, width, rows, 0),
+        Some((step_width, base)) if step_width < width => {
+            if steps {
+                return None;
+            }
+            (1u8, step_width, rows - 1, base)
+        }
+        Some((step_width, base)) if steps => (1u8, step_width, rows - 1, base),
+        _ if steps => return None,
+        _ => (0u8, width, rows, 0),
     };
     let null_bytes = if null_mode == NULLS_EACH { rows } else { 0 };
     let len = PACKED_HEAD + count * width + null_bytes;
@@ -1834,6 +1859,10 @@ const DICT_LENGTHS: u8 = 2;
 const ROW_IDS_RAW: u8 = 1;
 /// Ascending ids with no gap: the first and the count
 const ROW_IDS_RANGE: u8 = 2;
+/// The count, then each id less the one before it (the first less zero)
+/// as a zigzag LEB128 varint; a file with it asks for the reader of
+/// packed blocks
+const ROW_IDS_DELTA: u8 = 3;
 /// Bloom hash: FNV-1a 64 over a type tag and the value's LE bytes, three
 /// probes, bits as LE u64 words
 const BLOOM_FNV1A64_K3: u8 = 1;
@@ -1876,7 +1905,8 @@ fn dense_integers(zone: Option<&ZoneMap>) -> bool {
 
 /// Whether a reader of plain blocks lacks the encoding of section `s`
 pub(crate) fn needs_packed_reader(s: &V5Section) -> bool {
-    s.kind == V5_DICT && s.encoding == DICT_LENGTHS
+    (s.kind == V5_DICT && s.encoding == DICT_LENGTHS)
+        || (s.kind == V5_ROW_IDS && s.encoding == ROW_IDS_DELTA)
 }
 
 /// The metadata of a volume as V5 sections, from the same parts the V4
@@ -1993,6 +2023,18 @@ pub(crate) fn v5_metadata_sections(
         b.extend_from_slice(&start.to_le_bytes());
         b.extend_from_slice(&(len as u64).to_le_bytes());
         sections.push(section(V5_ROW_IDS, true, ROW_IDS_RANGE, false, b));
+    } else if lengths {
+        // Ids a merge interleaved ascend with small gaps: most deltas are
+        // one byte, and runs of them compress to little
+        let mut b = Vec::with_capacity(8 + ids.len() * 2);
+        b.extend_from_slice(&(ids.len() as u64).to_le_bytes());
+        let mut prev = 0i64;
+        for id in ids.iter() {
+            let delta = id.wrapping_sub(prev);
+            push_varint(&mut b, ((delta << 1) ^ (delta >> 63)) as u64);
+            prev = id;
+        }
+        sections.push(section(V5_ROW_IDS, true, ROW_IDS_DELTA, true, b));
     } else {
         let mut b = Vec::with_capacity(8 + ids.len() * 8);
         b.extend_from_slice(&(ids.len() as u64).to_le_bytes());
@@ -2261,6 +2303,26 @@ pub(crate) fn v5_metadata_from_sections(
             }
             super::row_ids::RowIds::from(ids)
         }
+        ROW_IDS_DELTA => {
+            let count = read_u64(data, &mut pos)?;
+            // Each id takes at least a byte, so a count the bytes cannot
+            // hold is refused before anything is sized by it
+            if count != row_count as u64 || row_count > data.len() - pos {
+                return Err(invalid("row id count"));
+            }
+            let mut ids = Vec::with_capacity(row_count);
+            let mut prev = 0i64;
+            for _ in 0..row_count {
+                let z = read_varint_u64(data, &mut pos)?;
+                let delta = ((z >> 1) as i64) ^ -((z & 1) as i64);
+                prev = prev.wrapping_add(delta);
+                ids.push(prev);
+            }
+            if pos != data.len() {
+                return Err(invalid("row id trailing bytes"));
+            }
+            super::row_ids::RowIds::from(ids)
+        }
         _ => return Err(invalid("row id encoding")),
     };
 
@@ -2370,6 +2432,23 @@ fn push_varint(out: &mut Vec<u8>, mut n: u64) {
         n >>= 7;
     }
     out.push(n as u8);
+}
+
+/// The LEB128 varint at `*pos`, of at most ten bytes as a u64 takes
+fn read_varint_u64(data: &[u8], pos: &mut usize) -> io::Result<u64> {
+    let mut n = 0u64;
+    for shift in (0..70).step_by(7) {
+        let byte = *data.get(*pos).ok_or_else(|| invalid("row id deltas"))?;
+        *pos += 1;
+        if shift == 63 && byte > 1 {
+            return Err(invalid("row id delta"));
+        }
+        n |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(n);
+        }
+    }
+    Err(invalid("row id delta"))
 }
 
 /// The LEB128 varint at `*pos`, of at most five bytes as a u32 takes
@@ -2598,6 +2677,41 @@ mod packed_tests {
         let mut plain = Vec::new();
         unpack_block(&packed, 2000, 4, &mut plain).unwrap();
         assert_eq!(plain, serialize_typed_block(&cells));
+    }
+
+    #[test]
+    fn ids_of_mostly_new_strings_also_pack_as_steps() {
+        // New strings step by one; a repeat now and then steps far back,
+        // which leaves the steps wider than the ids
+        let ids: Vec<u32> = (0..60_000u32)
+            .map(|i| if i % 997 == 0 { i / 2 } else { i })
+            .collect();
+        let nulls = vec![false; ids.len()];
+        let cells = TypedCells::Dictionary {
+            ids: &ids,
+            nulls: &nulls,
+        };
+        let packed = pack_typed_block(&cells).unwrap();
+        let stepped = pack_typed_block_stepped(&cells).unwrap();
+        assert_eq!(packed[1], 0, "the default layout keeps the ids");
+        assert_eq!(stepped[1], 1, "the alternative keeps the steps");
+        for block in [&packed, &stepped] {
+            let mut plain = Vec::new();
+            unpack_block(block, ids.len(), 4, &mut plain).unwrap();
+            assert_eq!(plain, serialize_typed_block(&cells));
+        }
+        // A codec finds the steps' run of ones
+        let lz4 = |b: &[u8]| lz4_flex::block::compress(b).len();
+        assert!(lz4(&stepped) * 4 < lz4(&packed));
+
+        // Where the default layout already steps there is no alternative
+        let ascending: Vec<i64> = (0..1000).collect();
+        let cells = TypedCells::Int64 {
+            values: &ascending,
+            nulls: &[false; 1000],
+        };
+        assert_eq!(pack_typed_block(&cells).unwrap()[1], 1);
+        assert!(pack_typed_block_stepped(&cells).is_none());
     }
 
     #[test]
