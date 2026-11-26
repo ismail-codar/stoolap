@@ -45,6 +45,7 @@ mod recovery_reseal_test;
 mod registry_close_test;
 mod retype_fixture_test;
 mod rowid_fixture_test;
+mod slot_fs_crash_test;
 mod snapshot_recovery_test;
 mod snapshot_system_test;
 mod stored_length_test;

@@ -24,7 +24,10 @@
 //! here and never through `std::fs`, so a mounted database is entirely in
 //! its backend.
 
+#[cfg(any(test, feature = "test-failpoints"))]
+pub mod memory;
 mod native;
+pub mod slots;
 
 use std::ffi::OsString;
 use std::io::{self, Read, Seek, SeekFrom, Write};
