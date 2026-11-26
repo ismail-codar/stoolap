@@ -34,8 +34,8 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     DomException, FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemGetDirectoryOptions,
-    FileSystemGetFileOptions, FileSystemReadWriteOptions, FileSystemSyncAccessHandle,
-    StorageManager,
+    FileSystemGetFileOptions, FileSystemReadWriteOptions, FileSystemRemoveOptions,
+    FileSystemSyncAccessHandle, StorageManager,
 };
 
 use super::slots::SlotMedium;
@@ -123,6 +123,14 @@ impl OpfsSlots {
     /// handle on each; a handle another context holds gives
     /// [`DatabaseInUse`], with every handle taken so far closed
     pub async fn open(name: &str, min_slots: usize) -> io::Result<Self> {
+        let global = js_sys::global();
+        if !Reflect::has(&global, &JsValue::from_str("FileSystemSyncAccessHandle")).unwrap_or(false)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "a database in the origin private file system needs a dedicated worker",
+            ));
+        }
         let root: FileSystemDirectoryHandle = wait(
             "opening the origin private file system",
             storage()?.get_directory(),
@@ -280,6 +288,29 @@ impl SlotMedium for OpfsSlots {
         self.handle(slot)?
             .flush()
             .map_err(|e| js_error("flushing a slot", e))
+    }
+}
+
+/// Removes the database directory `name` with every slot file in it,
+/// which is no error when there is none; a directory another context
+/// holds gives [`DatabaseInUse`]
+pub async fn remove(name: &str) -> io::Result<()> {
+    let root: FileSystemDirectoryHandle = wait(
+        "opening the origin private file system",
+        storage()?.get_directory(),
+    )
+    .await?;
+    let options = FileSystemRemoveOptions::new();
+    options.set_recursive(true);
+    match JsFuture::from(root.remove_entry_with_options(name, &options)).await {
+        Ok(_) => Ok(()),
+        Err(e) => match e.dyn_ref::<DomException>().map(|d| d.name()) {
+            Some(n) if n == "NotFoundError" => Ok(()),
+            Some(n) if n == "NoModificationAllowedError" || n == "InvalidModificationError" => Err(
+                io::Error::new(io::ErrorKind::ResourceBusy, DatabaseInUse(name.to_owned())),
+            ),
+            _ => Err(js_error("removing the database directory", e)),
+        },
     }
 }
 

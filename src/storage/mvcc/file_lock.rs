@@ -21,7 +21,7 @@
 //!
 
 use crate::storage::fs::{self, File, OpenOptions};
-#[cfg(not(target_os = "wasi"))]
+#[cfg(not(any(target_os = "wasi", target_arch = "wasm32")))]
 use std::io::Write;
 use std::path::Path;
 
@@ -86,9 +86,10 @@ impl FileLock {
         }
 
         // Now that we hold the lock, clear and rewrite with our PID.
-        // std::process::id() is not supported on WASI, so skip on that target.
-        #[cfg(not(target_os = "wasi"))]
-        {
+        // std::process::id() is not supported on WASI or in a browser, and
+        // a mounted backend's lock is the backend's own
+        #[cfg(not(any(target_os = "wasi", target_arch = "wasm32")))]
+        if file.as_native().is_some() {
             file.set_len(0)
                 .map_err(|e| Error::internal(format!("failed to truncate lock file: {}", e)))?;
             let pid = std::process::id();

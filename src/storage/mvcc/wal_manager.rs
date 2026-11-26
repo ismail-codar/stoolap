@@ -2471,16 +2471,8 @@ impl WALManager {
     fn sync_directory(dir: &Path) -> Result<()> {
         #[cfg(any(test, feature = "test-failpoints"))]
         crate::test_failpoints::wal_directory_syncing();
-        #[cfg(not(windows))]
-        {
-            let d = File::open(dir)
-                .map_err(|e| Error::internal(format!("failed to open WAL directory: {}", e)))?;
-            crate::storage::volume::io::sync_ordered(&d)
-                .map_err(|e| Error::internal(format!("failed to sync WAL directory: {}", e)))?;
-        }
-        #[cfg(windows)]
-        let _ = dir;
-        Ok(())
+        crate::storage::fs::sync_dir(dir)
+            .map_err(|e| Error::internal(format!("failed to sync WAL directory: {}", e)))
     }
 }
 

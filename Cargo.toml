@@ -113,12 +113,17 @@ web-sys = { version = "0.3", features = [
     # The origin private file system a browser database lives in
     "DomException", "StorageManager", "FileSystemDirectoryHandle", "FileSystemFileHandle",
     "FileSystemGetDirectoryOptions", "FileSystemGetFileOptions", "FileSystemReadWriteOptions",
-    "FileSystemSyncAccessHandle",
+    "FileSystemRemoveOptions", "FileSystemSyncAccessHandle",
 ] }
 getrandom_03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 web-time = "1.1"
 
-[dev-dependencies]
+# Browser tests (tests/wasm), run by wasm-bindgen-test-runner
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test = "0.3"
+
+# The native tests and benches; several of these build for no wasm32 target
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 anyhow = "1.0"
 criterion = { version = "0.8", features = ["html_reports"] }
 proptest = "1.4"

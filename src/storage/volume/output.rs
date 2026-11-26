@@ -793,10 +793,8 @@ impl VolumeFileWriter {
         col_count: usize,
         num_groups: usize,
     ) -> Result<FrozenVolume> {
-        #[cfg(not(windows))]
         if let Some(dir) = self.final_path.parent() {
-            let d = File::open(dir).map_err(|e| io_error("failed to open volume directory", e))?;
-            super::io::sync_ordered(&d)
+            crate::storage::fs::sync_dir(dir)
                 .map_err(|e| io_error("failed to fsync volume directory", e))?;
         }
         // The volume is handed over only over a file its readers can open

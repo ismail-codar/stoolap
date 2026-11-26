@@ -3065,7 +3065,7 @@ impl TempFiles {
             .ok_or_else(|| invalid("side file path has no name"))?;
         let build_dir = dir.join(format!(
             "{name}.build-{}-{generation:x}",
-            std::process::id()
+            crate::storage::fs::process_id()
         ));
         crate::storage::fs::create_dir(&build_dir)?;
         Ok(Self {

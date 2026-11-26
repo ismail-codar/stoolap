@@ -1,0 +1,33 @@
+// The files of tests/fixtures/opfs/small, by path inside the database, for
+// tests/wasm/opfs.rs to include; regenerate with generate.sql and list the
+// files again
+&[
+    (
+        "volumes/elements/manifest.bin",
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/opfs/small/volumes/elements/manifest.bin")),
+    ),
+    (
+        "volumes/elements/vol_00066131f9a0f3a4.sidx",
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/opfs/small/volumes/elements/vol_00066131f9a0f3a4.sidx")),
+    ),
+    (
+        "volumes/elements/vol_00066131f9a0f3a4.vol",
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/opfs/small/volumes/elements/vol_00066131f9a0f3a4.vol")),
+    ),
+    (
+        "volumes/properties/manifest.bin",
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/opfs/small/volumes/properties/manifest.bin")),
+    ),
+    (
+        "volumes/properties/vol_00066131f9a781b8.vol",
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/opfs/small/volumes/properties/vol_00066131f9a781b8.vol")),
+    ),
+    (
+        "wal/checkpoint.meta",
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/opfs/small/wal/checkpoint.meta")),
+    ),
+    (
+        "wal/wal_00000001-20261126-181851-lsn-20014.log",
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/opfs/small/wal/wal_00000001-20261126-181851-lsn-20014.log")),
+    ),
+]

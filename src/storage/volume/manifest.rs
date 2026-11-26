@@ -742,13 +742,10 @@ impl TableManifest {
         // The full sync of the directory makes the rename durable, and
         // with it everything the publication ordered before this point.
         // Windows does not support opening directories for fsync;
-        // NTFS metadata is flushed with the file's sync_all().
-        #[cfg(not(windows))]
+        // NTFS metadata is flushed with the file's sync_all(). A mounted
+        // backend makes a rename durable itself
         if let Some(parent) = path.parent() {
-            let d = crate::storage::fs::File::open(parent).map_err(|e| {
-                crate::core::Error::internal(format!("failed to open dir for fsync: {}", e))
-            })?;
-            d.sync_all().map_err(|e| {
+            crate::storage::fs::sync_dir(parent).map_err(|e| {
                 crate::core::Error::internal(format!("failed to fsync manifest dir: {}", e))
             })?;
         }

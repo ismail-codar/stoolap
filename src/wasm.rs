@@ -38,6 +38,22 @@ use crate::core::Value;
 pub struct StoolapDB {
     db: Database,
     tx: RefCell<Option<ApiTransaction>>,
+    /// The origin private file system directory the database lives in
+    #[cfg(target_os = "unknown")]
+    opfs: Option<opfs_db::OpfsDb>,
+    closed: std::cell::Cell<bool>,
+}
+
+/// Sends a panic's message to the console, set once
+fn set_panic_hook() {
+    use std::sync::Once;
+    static SET_HOOK: Once = Once::new();
+    SET_HOOK.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            let msg = format!("stoolap panic: {}", info);
+            web_sys::console::error_1(&msg.into());
+        }));
+    });
 }
 
 #[wasm_bindgen]
@@ -45,22 +61,52 @@ impl StoolapDB {
     /// Create a new in-memory Stoolap database.
     #[wasm_bindgen(constructor)]
     pub fn new() -> Result<StoolapDB, JsValue> {
-        // Set panic hook once (avoid leaking on repeated new() calls)
-        use std::sync::Once;
-        static SET_HOOK: Once = Once::new();
-        SET_HOOK.call_once(|| {
-            std::panic::set_hook(Box::new(|info| {
-                let msg = format!("stoolap panic: {}", info);
-                web_sys::console::error_1(&msg.into());
-            }));
-        });
-
+        set_panic_hook();
         let db = Database::open_in_memory()
             .map_err(|e| JsValue::from_str(&format!("Failed to open database: {}", e)))?;
         Ok(StoolapDB {
             db,
             tx: RefCell::new(None),
+            #[cfg(target_os = "unknown")]
+            opfs: None,
+            closed: std::cell::Cell::new(false),
         })
+    }
+
+    /// Runs a checkpoint: every committed row sealed into volumes and the
+    /// log cut behind them. Not inside a transaction
+    pub fn checkpoint(&self) -> Result<(), JsValue> {
+        self.usable()?;
+        self.db
+            .execute("PRAGMA CHECKPOINT", ())
+            .map(|_| ())
+            .map_err(|e| js_error(&e.to_string()))
+    }
+
+    /// Makes every commit that returned durable; with `sync: "normal"`,
+    /// the default, a commit is durable only after this, a checkpoint or
+    /// close
+    pub fn flush(&self) -> Result<(), JsValue> {
+        self.usable()?;
+        self.db.flush().map_err(|e| js_error(&e.to_string()))
+    }
+
+    /// Closes the database: an open transaction is rolled back, and a
+    /// database in the origin private file system is checkpointed and its
+    /// directory let go, so another tab or worker can open it
+    pub fn close(&self) -> Result<(), JsValue> {
+        if self.closed.replace(true) {
+            return Ok(());
+        }
+        if let Some(mut tx) = self.tx.borrow_mut().take() {
+            let _ = tx.rollback();
+        }
+        let closed = self.db.close();
+        #[cfg(target_os = "unknown")]
+        if let Some(opfs) = &self.opfs {
+            opfs.release();
+        }
+        closed.map_err(|e| js_error(&e.to_string()))
     }
 
     /// Return the Stoolap version string (e.g. "0.3.1-abc1234").
@@ -108,8 +154,25 @@ impl StoolapDB {
     }
 }
 
+impl Drop for StoolapDB {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
 impl StoolapDB {
+    /// An error once the database is closed
+    fn usable(&self) -> Result<(), JsValue> {
+        if self.closed.get() {
+            return Err(coded_error("closed", "the database is closed"));
+        }
+        Ok(())
+    }
+
     fn execute_inner(&self, sql: &str) -> String {
+        if self.closed.get() {
+            return error_json("the database is closed");
+        }
         let trimmed = sql.trim();
         if trimmed.is_empty() {
             return r#"{"type":"affected","affected":0}"#.to_string();
@@ -254,9 +317,42 @@ impl StoolapDB {
 fn error_json(msg: &str) -> String {
     serde_json::json!({
         "type": "error",
+        "code": code_of(msg),
         "message": msg
     })
     .to_string()
+}
+
+/// The code JavaScript tells an error by, from what its message names
+fn code_of(message: &str) -> &'static str {
+    if message.contains("capacity exhausted") {
+        "capacity_exhausted"
+    } else if message.contains("storage quota") {
+        "quota_exceeded"
+    } else if message.contains("another tab or worker") {
+        "in_use"
+    } else if message.contains("this build leaves out")
+        || message.contains("needs a dedicated worker")
+        || message.contains("needs a secure context")
+    {
+        "unsupported"
+    } else if message.contains("the database is closed") {
+        "closed"
+    } else {
+        "error"
+    }
+}
+
+/// A JavaScript `Error` with a `code` property
+fn coded_error(code: &str, message: &str) -> JsValue {
+    let error = js_sys::Error::new(message);
+    let _ = js_sys::Reflect::set(&error, &"code".into(), &code.into());
+    error.into()
+}
+
+/// A JavaScript `Error` with the code its message names
+fn js_error(message: &str) -> JsValue {
+    coded_error(code_of(message), message)
 }
 
 /// Convert a Value to serde_json::Value (mirrors CLI's value_to_json)
@@ -393,4 +489,429 @@ fn split_sql_statements(input: &str) -> Vec<String> {
     }
 
     statements
+}
+
+/// A database in the browser's origin private file system: one directory
+/// of slot files a [`SlotFs`](crate::storage::fs::slots::SlotFs) keeps the
+/// database's files in
+#[cfg(target_os = "unknown")]
+mod opfs_db {
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use js_sys::{Array, Object, Reflect, Uint8Array};
+    use wasm_bindgen::prelude::*;
+    use wasm_bindgen::JsCast;
+
+    use super::{coded_error, js_error, set_panic_hook, StoolapDB};
+    use crate::api::Database;
+    use crate::storage::fs::opfs::{self, OpfsSlots};
+    use crate::storage::fs::slots::{SlotFs, SlotMedium};
+    use crate::storage::fs::{self as sfs, Backend};
+
+    /// The file whose presence says a directory holds a whole database:
+    /// written when a database is created, and last by an import
+    const COMPLETE: &str = ".complete";
+    /// The free slots a database keeps at least, topped up when it opens
+    const SPARE_SLOTS: usize = 32;
+    /// Slots a database starts with when the options name none
+    const DEFAULT_CAPACITY: usize = 64;
+
+    /// The directory a database lives in, with its pool mounted
+    pub(super) struct OpfsDb {
+        root: PathBuf,
+        medium: Arc<OpfsSlots>,
+        pool: Arc<SlotFs>,
+    }
+
+    impl OpfsDb {
+        /// Unmounts the pool and gives up every handle on the directory
+        pub(super) fn release(&self) {
+            sfs::unmount(&self.root);
+            self.medium.close();
+        }
+    }
+
+    struct Options {
+        capacity: usize,
+        sync: String,
+        codec: Option<String>,
+        checkpoint_on_close: bool,
+    }
+
+    fn options(js: &JsValue) -> Result<Options, JsValue> {
+        let get = |key: &str| -> Option<JsValue> {
+            if !js.is_object() {
+                return None;
+            }
+            Reflect::get(js, &key.into())
+                .ok()
+                .filter(|v| !v.is_undefined() && !v.is_null())
+        };
+        let capacity = match get("capacity") {
+            None => DEFAULT_CAPACITY,
+            Some(v) => match v.as_f64() {
+                Some(n) if (1.0..=65_536.0).contains(&n) => n as usize,
+                _ => {
+                    return Err(coded_error(
+                        "invalid_option",
+                        "capacity is a slot count from 1 to 65536",
+                    ));
+                }
+            },
+        };
+        let sync = match get("sync").map(|v| v.as_string()) {
+            None => "normal".to_owned(),
+            Some(Some(s)) if matches!(s.as_str(), "full" | "normal" | "none") => s,
+            Some(_) => {
+                return Err(coded_error(
+                    "invalid_option",
+                    "sync is \"full\", \"normal\" or \"none\"",
+                ));
+            }
+        };
+        let codec = match get("codec").map(|v| v.as_string()) {
+            None => None,
+            Some(Some(s)) if matches!(s.as_str(), "lz4" | "zstd") => Some(s),
+            Some(_) => {
+                return Err(coded_error(
+                    "invalid_option",
+                    "codec is \"lz4\" or \"zstd\"",
+                ));
+            }
+        };
+        let checkpoint_on_close = match get("checkpointOnClose") {
+            None => true,
+            Some(v) => v.as_bool().ok_or_else(|| {
+                coded_error("invalid_option", "checkpointOnClose is true or false")
+            })?,
+        };
+        Ok(Options {
+            capacity,
+            sync,
+            codec,
+            checkpoint_on_close,
+        })
+    }
+
+    /// Letters, digits, `-`, `_` and `.`, not starting with `.`
+    fn check_name(name: &str) -> Result<(), JsValue> {
+        let ok = !name.is_empty()
+            && name.len() <= 128
+            && !name.starts_with('.')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+        if ok {
+            Ok(())
+        } else {
+            Err(coded_error(
+                "invalid_name",
+                &format!(
+                    "{name:?} is not a database name: letters, digits, '-', '_' and '.', not first"
+                ),
+            ))
+        }
+    }
+
+    fn root_of(name: &str) -> PathBuf {
+        PathBuf::from("/opfs").join(name)
+    }
+
+    fn dsn(root: &Path, options: &Options) -> String {
+        let mut dsn = format!("file://{}?sync_mode={}", root.display(), options.sync);
+        if let Some(codec) = &options.codec {
+            dsn.push_str("&volume_codec=");
+            dsn.push_str(codec);
+        }
+        if !options.checkpoint_on_close {
+            dsn.push_str("&checkpoint_on_close=off");
+        }
+        dsn
+    }
+
+    fn in_use(name: &str) -> JsValue {
+        coded_error(
+            "in_use",
+            &format!("database {name} is open in another tab or worker"),
+        )
+    }
+
+    fn io_error(e: std::io::Error) -> JsValue {
+        js_error(&e.to_string())
+    }
+
+    /// Writes `bytes` to a new file at `path` and syncs it
+    fn write_durable(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            sfs::create_dir_all(parent)?;
+        }
+        let mut file = sfs::File::create(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    }
+
+    /// Opens the directory `name` with at least `capacity` slots and
+    /// `SPARE_SLOTS` free ones, and mounts its pool
+    async fn mount(name: &str, capacity: usize) -> Result<OpfsDb, JsValue> {
+        let root = root_of(name);
+        if sfs::is_mounted(&root) {
+            return Err(in_use(name));
+        }
+        let medium = Arc::new(OpfsSlots::open(name, capacity).await.map_err(io_error)?);
+        let pool = match SlotFs::open(&root, Arc::clone(&medium) as Arc<dyn SlotMedium>) {
+            Ok(pool) => Arc::new(pool),
+            Err(e) => {
+                medium.close();
+                return Err(io_error(e));
+            }
+        };
+        let free = pool.free_slots();
+        if free < SPARE_SLOTS {
+            if let Err(e) = medium.grow(SPARE_SLOTS - free).await {
+                medium.close();
+                return Err(io_error(e));
+            }
+            pool.grown();
+        }
+        sfs::mount(&root, Arc::clone(&pool) as Arc<dyn Backend>);
+        Ok(OpfsDb { root, medium, pool })
+    }
+
+    /// Opens the database an import left and checks it whole: every volume
+    /// read and checked, and every row of every table decoded
+    fn validate(dsn: &str) -> Result<(), JsValue> {
+        use crate::storage::volume::io::VolumeCheck;
+        let unsupported = |message: &str, otherwise: &'static str| {
+            if message.contains("this build leaves out") {
+                "unsupported"
+            } else {
+                otherwise
+            }
+        };
+        let db = Database::open(dsn).map_err(|e| js_error(&e.to_string()))?;
+        let checked = (|| {
+            for (table, segment, check) in db.engine().verify_volumes() {
+                let (code, why) = match check {
+                    VolumeCheck::Verified { .. } => continue,
+                    VolumeCheck::Unreadable(why) => ("missing_files", why),
+                    VolumeCheck::Damaged(why) | VolumeCheck::Failed(why) => ("invalid_import", why),
+                };
+                return Err(coded_error(
+                    unsupported(&why, code),
+                    &format!("table {table}, volume {segment}: {why}"),
+                ));
+            }
+            let tables: Vec<String> = db
+                .query("SHOW TABLES", ())
+                .and_then(|rows| {
+                    rows.map(|row| row.and_then(|r| r.get::<String>(0)))
+                        .collect()
+                })
+                .map_err(|e| js_error(&e.to_string()))?;
+            for table in tables {
+                let sql = format!("SELECT * FROM \"{}\"", table.replace('"', "\"\""));
+                let rows = db.query(&sql, ()).map_err(|e| js_error(&e.to_string()))?;
+                for row in rows {
+                    row.map_err(|e| {
+                        let message = format!("table {table}: {e}");
+                        coded_error(unsupported(&message, "invalid_import"), &message)
+                    })?;
+                }
+            }
+            Ok(())
+        })();
+        let closed = db.close();
+        checked?;
+        closed.map_err(|e| js_error(&e.to_string()))
+    }
+
+    /// One `{ path, data }` entry of an import
+    fn entry(value: JsValue) -> Result<(String, Vec<u8>), JsValue> {
+        let path = Reflect::get(&value, &"path".into())
+            .ok()
+            .and_then(|p| p.as_string())
+            .ok_or_else(|| coded_error("invalid_import", "an entry without a string path"))?;
+        let relative = !path.is_empty()
+            && path != COMPLETE
+            && !path.contains('\\')
+            && path
+                .split('/')
+                .all(|p| !p.is_empty() && p != "." && p != "..");
+        if !relative {
+            return Err(coded_error(
+                "invalid_import",
+                &format!("{path:?} is not a relative path inside the database"),
+            ));
+        }
+        let data = Reflect::get(&value, &"data".into())
+            .ok()
+            .and_then(|d| d.dyn_into::<Uint8Array>().ok())
+            .ok_or_else(|| {
+                coded_error(
+                    "invalid_import",
+                    &format!("{path}: data is not a Uint8Array"),
+                )
+            })?;
+        Ok((path, data.to_vec()))
+    }
+
+    #[wasm_bindgen]
+    impl StoolapDB {
+        /// Opens the database `name` in the origin private file system,
+        /// creating it when the name holds none. Runs in a dedicated
+        /// worker only. Options: `capacity`, the slots, each one file, to
+        /// start with (64); `sync`, `"full"`, `"normal"` (the default) or
+        /// `"none"`; `codec` for new volumes, `"lz4"` or `"zstd"`;
+        /// `checkpointOnClose`, whether `close` seals the hot rows into
+        /// volumes first (true)
+        #[wasm_bindgen(js_name = openOpfs)]
+        pub async fn open_opfs(name: String, options: JsValue) -> Result<StoolapDB, JsValue> {
+            set_panic_hook();
+            check_name(&name)?;
+            let options = self::options(&options)?;
+            let opfs = mount(&name, options.capacity).await?;
+            let names = opfs.pool.names();
+            if names.is_empty() {
+                if let Err(e) = write_durable(&opfs.root.join(COMPLETE), b"") {
+                    opfs.release();
+                    return Err(io_error(e));
+                }
+            } else if !names.iter().any(|n| n == COMPLETE) {
+                opfs.release();
+                return Err(coded_error(
+                    "incomplete_import",
+                    &format!("database {name} holds an import that did not finish; remove it"),
+                ));
+            }
+            let db = match Database::open(&dsn(&opfs.root, &options)) {
+                Ok(db) => db,
+                Err(e) => {
+                    opfs.release();
+                    return Err(js_error(&e.to_string()));
+                }
+            };
+            Ok(StoolapDB {
+                db,
+                tx: Default::default(),
+                opfs: Some(opfs),
+                closed: Default::default(),
+            })
+        }
+
+        /// Writes `files`, an array of `{ path, data }` with `data` a
+        /// `Uint8Array`, as the new database `name`, and checks every
+        /// volume and row before it marks the import whole. A name that
+        /// holds a database is refused; a failed import leaves the name
+        /// empty
+        #[wasm_bindgen(js_name = importFiles)]
+        pub async fn import_files(
+            name: String,
+            files: Array,
+            options: JsValue,
+        ) -> Result<(), JsValue> {
+            set_panic_hook();
+            check_name(&name)?;
+            let options = self::options(&options)?;
+            let entries = files.iter().map(entry).collect::<Result<Vec<_>, _>>()?;
+            let capacity = options.capacity.max(entries.len() + SPARE_SLOTS);
+            let opfs = mount(&name, capacity).await?;
+            if !opfs.pool.names().is_empty() {
+                opfs.release();
+                return Err(coded_error(
+                    "exists",
+                    &format!("database {name} already exists"),
+                ));
+            }
+            let imported = (|| {
+                for (path, data) in &entries {
+                    write_durable(&opfs.root.join(path), data).map_err(io_error)?;
+                }
+                validate(&dsn(&opfs.root, &options))?;
+                write_durable(&opfs.root.join(COMPLETE), b"").map_err(io_error)
+            })();
+            opfs.release();
+            if let Err(e) = imported {
+                let _ = opfs::remove(&name).await;
+                return Err(e);
+            }
+            Ok(())
+        }
+
+        /// Removes the database `name` with every file of it; one that is
+        /// open gives `in_use`
+        pub async fn remove(name: String) -> Result<(), JsValue> {
+            check_name(&name)?;
+            if sfs::is_mounted(&root_of(&name)) {
+                return Err(in_use(&name));
+            }
+            opfs::remove(&name).await.map_err(io_error)
+        }
+
+        /// Asks the browser to keep the origin's storage under storage
+        /// pressure; resolves to whether it will
+        pub async fn persist() -> Result<bool, JsValue> {
+            opfs::persist().await.map_err(io_error)
+        }
+
+        /// The database's files after a checkpoint, as the array of
+        /// `{ path, data }` that `importFiles` takes
+        #[wasm_bindgen(js_name = exportFiles)]
+        pub fn export_files(&self) -> Result<Array, JsValue> {
+            let opfs = self.opfs_db()?;
+            if self.tx.borrow().is_some() {
+                return Err(coded_error(
+                    "in_transaction",
+                    "commit or roll back before an export",
+                ));
+            }
+            self.checkpoint()?;
+            let files = Array::new();
+            for name in opfs.pool.names() {
+                if name == COMPLETE || name == "db.lock" {
+                    continue;
+                }
+                let data = sfs::read(opfs.root.join(&name)).map_err(io_error)?;
+                let entry = Object::new();
+                Reflect::set(&entry, &"path".into(), &name.into())?;
+                Reflect::set(&entry, &"data".into(), &Uint8Array::from(&data[..]))?;
+                files.push(&entry);
+            }
+            Ok(files)
+        }
+
+        /// The pool's free slots, each one file the database can create;
+        /// undefined for a database in memory
+        #[wasm_bindgen(js_name = freeSlots)]
+        pub fn free_slots(&self) -> Option<u32> {
+            self.opfs.as_ref().map(|o| o.pool.free_slots() as u32)
+        }
+
+        /// Adds `more` slots to the pool and resolves to the free slots
+        /// after; call it between statements when `freeSlots()` runs low
+        pub fn reserve(&self, more: u32) -> js_sys::Promise {
+            let parts = self
+                .opfs
+                .as_ref()
+                .map(|o| (Arc::clone(&o.medium), Arc::clone(&o.pool)));
+            wasm_bindgen_futures::future_to_promise(async move {
+                let Some((medium, pool)) = parts else {
+                    return Ok(JsValue::UNDEFINED);
+                };
+                medium.grow(more as usize).await.map_err(io_error)?;
+                pool.grown();
+                Ok(JsValue::from(pool.free_slots() as u32))
+            })
+        }
+    }
+
+    impl StoolapDB {
+        fn opfs_db(&self) -> Result<&OpfsDb, JsValue> {
+            self.usable()?;
+            self.opfs
+                .as_ref()
+                .ok_or_else(|| coded_error("unsupported", "the database is in memory"))
+        }
+    }
 }

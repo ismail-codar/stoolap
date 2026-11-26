@@ -108,6 +108,17 @@ jobs:
         wasm-pack build --dev --target nodejs --out-dir target/wasm-smoke --no-pack . -- --no-default-features --features wasm,zstd
         node .github/wasm-smoke/smoke.cjs target/wasm-smoke
 
+    # The origin private file system tests run in a dedicated worker of a headless Chrome
+    - name: Run the origin private file system tests in Chrome
+      run: wasm-pack test --headless --chrome . -- --test wasm --no-default-features --features wasm,zstd
+
+    - name: Report the release module's size
+      run: |
+        wasm-pack build --release --target web --out-dir target/wasm-size --no-pack . -- --no-default-features --features wasm,zstd
+        raw=$(stat -c %s target/wasm-size/stoolap_bg.wasm)
+        gz=$(gzip -9 -c target/wasm-size/stoolap_bg.wasm | wc -c)
+        echo "stoolap_bg.wasm: $raw bytes, $gz gzipped" | tee -a "$GITHUB_STEP_SUMMARY"
+
   test:
     name: Test
     runs-on: ${{ matrix.os }}

@@ -112,6 +112,19 @@ pub fn is_mounted(path: &Path) -> bool {
     backend_of(path).is_some()
 }
 
+/// The process's id, to keep a temporary name apart from another
+/// process's; 0 in a browser, where one worker holds a database alone
+pub fn process_id() -> u32 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::process::id()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+}
+
 /// The error a backend gives for a path it holds nothing at
 pub fn not_found(path: &Path) -> io::Error {
     io::Error::new(
