@@ -13695,7 +13695,14 @@ impl Executor {
                     }
                     (Named::Cte(cte), None) => Some(StatementSource::Cte(cte)),
                     (Named::View(view), None) => {
-                        let result = self.execute_view_body(&view, inner_ctx)?;
+                        let scope = ts.alias.as_ref().map_or(name, |alias| &alias.value_lower);
+                        let result = self.execute_view_body_where(
+                            &view,
+                            inner_ctx,
+                            stmt.where_clause.as_deref(),
+                            scope,
+                            true,
+                        )?;
                         Some(StatementSource::Stream(result.columns().to_vec(), result))
                     }
                     (Named::Table, Some(as_of)) => {

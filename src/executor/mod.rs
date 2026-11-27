@@ -86,6 +86,7 @@ mod set_ops;
 mod show;
 mod subquery;
 pub mod utils;
+mod view_filter;
 mod volatility;
 mod window;
 

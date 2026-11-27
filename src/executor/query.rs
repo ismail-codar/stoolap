@@ -433,6 +433,10 @@ struct SideRead<'a> {
     bare: Option<&'a NestedPlan>,
     /// A side that is a join keeps both columns of a pair it merges
     apart: bool,
+    /// The side's conditions as the WHERE gives them, even when the blocks
+    /// ask them and `filter` is None: a view side narrows its query by them,
+    /// which drops only rows the conditions would
+    narrow: Option<&'a Expression>,
 }
 
 /// A WHERE asked of joined rows, bound to what the statement's run holds
@@ -4240,6 +4244,7 @@ impl Executor {
             plan: side_plan(0),
             bare: bare_plan(0),
             apart,
+            narrow: left_filter.as_ref(),
         };
         let right_read = SideRead {
             filter: match (sourced[1], reads_plain[1]) {
@@ -4251,6 +4256,7 @@ impl Executor {
             plan: side_plan(1),
             bare: bare_plan(1),
             apart,
+            narrow: right_filter.as_ref(),
         };
         let where_blocks = statement_run.and_then(|run| run.site(false));
         let pair_blocks = statement_run.and_then(|run| run.site(true));
@@ -6289,6 +6295,62 @@ impl Executor {
             Some(&view_plan.classification),
             Some(&view_plan.compiled),
         )?;
+        Self::view_named(view_def, result)
+    }
+
+    /// The rows of a view's own query, one view deeper than `ctx`, its WHERE
+    /// joined by the conjuncts of `filter`, the reader's filter on the view's
+    /// rows, that the query can test itself (see `view_filter`). `scope` is
+    /// the name the reader reads the view by, and `bare` whether a column
+    /// name the reader writes bare can only be the view's
+    pub(super) fn execute_view_body_where(
+        &self,
+        view_def: &ViewDefinition,
+        ctx: &ExecutionContext,
+        filter: Option<&Expression>,
+        scope: &str,
+        bare: bool,
+    ) -> Result<Box<dyn QueryResult>> {
+        if let Some(filter) = filter {
+            let columns = view_def.columns();
+            Self::check_view_depth(ctx)?;
+            let view_plan = self.parse_view_statement(&view_def.query)?;
+            if let Statement::Select(view_select) = view_plan.statement.as_ref()
+                && let Some(narrowed) = super::view_filter::narrowed_view_query(
+                    view_select,
+                    columns,
+                    filter,
+                    scope,
+                    bare,
+                    ctx.params(),
+                )
+            {
+                // The narrowed query plans afresh: the view's own plan is of its rows unfiltered
+                let plan = CachedPlanRef::new(
+                    Arc::new(Statement::Select(narrowed)),
+                    ParamSlots::default(),
+                );
+                let Statement::Select(narrowed) = plan.statement.as_ref() else {
+                    unreachable!("the plan holds the SELECT it was made of")
+                };
+                let nested_ctx = ctx.with_incremented_view_depth();
+                let result = self.execute_source_statement(
+                    narrowed,
+                    &nested_ctx,
+                    Some(&plan.classification),
+                    Some(&plan.compiled),
+                )?;
+                return Self::view_named(view_def, result);
+            }
+        }
+        self.execute_view_body(view_def, ctx)
+    }
+
+    /// `result`, a view query's rows, under the view's column names
+    fn view_named(
+        view_def: &ViewDefinition,
+        result: Box<dyn QueryResult>,
+    ) -> Result<Box<dyn QueryResult>> {
         let columns = match view_def.columns() {
             Some(columns) => columns,
             None => view_def.record_columns(result.columns().to_vec()),
@@ -6377,12 +6439,15 @@ impl Executor {
     }
 
     /// Execute a table expression with optional filter pushdown
-    /// This is used by JOIN to push WHERE predicates to individual table scans
+    /// This is used by JOIN to push WHERE predicates to individual table scans.
+    /// A view narrows its query by `filter`, else by `narrow`, the side's
+    /// conditions something else asks of its rows
     pub(crate) fn execute_table_expression_with_filter(
         &self,
         expr: &Expression,
         ctx: &ExecutionContext,
         filter: Option<&Expression>,
+        narrow: Option<&Expression>,
     ) -> Result<(Box<dyn QueryResult>, Vec<String>)> {
         match expr {
             Expression::TableSource(ts) => {
@@ -6438,7 +6503,11 @@ impl Executor {
                     if ts.as_of.is_some() {
                         return Err(Self::as_of_not_a_table(table_name));
                     }
-                    let result = self.execute_view_body(&view_def, ctx)?;
+                    // A join pushes a side's filter by the bare names of its columns
+                    let scope = ts.alias.as_ref().unwrap_or(&ts.name).value_lower.clone();
+                    let narrow = filter.or(narrow);
+                    let result =
+                        self.execute_view_body_where(&view_def, ctx, narrow, &scope, true)?;
                     let columns = result.columns().to_vec();
 
                     // Prefix column names with view alias (or view name if no alias)
@@ -6652,7 +6721,7 @@ impl Executor {
                 }
                 _ => {
                     let (result, columns) =
-                        self.execute_table_expression_with_filter(expr, ctx, filter)?;
+                        self.execute_table_expression_with_filter(expr, ctx, filter, side.narrow)?;
                     (result, columns, false, None)
                 }
             },

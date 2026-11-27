@@ -64,10 +64,13 @@ for (const table of tables) {
     }
   }
   if (batch.length) await write(`INSERT INTO ${ident(table)} VALUES ${batch.join(', ')};\n`);
-  // The SQLite file's own indexes, but the one its primary key makes
+  // The SQLite file's own indexes, its UNIQUE constraints', and its primary
+  // key's, except one over the table's integer key alone, which is the key
+  const integerKey = pk.length === 1 && defs[columns.indexOf(pk[0])].endsWith(' PRIMARY KEY');
   for (const index of sqlite.prepare(`PRAGMA index_list(${ident(table)})`).all()) {
-    if (index.origin !== 'c') continue;
-    const cols = sqlite.prepare(`PRAGMA index_info(${ident(index.name)})`).all().map((c) => ident(c.name));
+    const names = sqlite.prepare(`PRAGMA index_info(${ident(index.name)})`).all().map((c) => c.name);
+    if (integerKey && index.unique && names.length === 1 && names[0] === pk[0].name) continue;
+    const cols = names.map(ident);
     const unique = index.unique ? 'UNIQUE ' : '';
     await write(`CREATE ${unique}INDEX ${ident(index.name)} ON ${ident(table)} (${cols.join(', ')});\n`);
   }
