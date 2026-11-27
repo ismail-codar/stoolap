@@ -1,10 +1,12 @@
 // Builds the demo's database from an IFC SQLite file with the native CLI,
 // and lists its files for the page to import.
 //
-//   node prepare.mjs <ifc-data.db> [--stoolap=<path to the stoolap binary>]
+//   node prepare.mjs <ifc-data.db> [--stoolap=<path to the stoolap binary>] [--no-indexes]
 //
 // Writes data/db/ (the database), data/dump.sql and data/files.json; the
-// data/ directory stays out of the repository.
+// data/ directory stays out of the repository. With --no-indexes the
+// tables get neither their primary keys nor their indexes, and the files
+// are data/db-noidx/, data/dump-noidx.sql and data/files-noidx.json.
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync, createWriteStream } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
@@ -18,11 +20,13 @@ if (!source) {
   console.error('usage: node prepare.mjs <ifc-data.db> [--stoolap=<path>]');
   process.exit(1);
 }
+const indexes = !process.argv.includes('--no-indexes');
+const suffix = indexes ? '' : '-noidx';
 const exe = process.platform === 'win32' ? 'stoolap.exe' : 'stoolap';
 const stoolap = stoolapArg ?? resolve(here, '../../target/release', exe);
 
 const data = join(here, 'data');
-const dbDir = join(data, 'db');
+const dbDir = join(data, `db${suffix}`);
 rmSync(dbDir, { recursive: true, force: true });
 mkdirSync(data, { recursive: true });
 
@@ -41,7 +45,7 @@ const tables = sqlite
   .all()
   .map((r) => r.name);
 
-const dumpPath = join(data, 'dump.sql');
+const dumpPath = join(data, `dump${suffix}.sql`);
 const out = createWriteStream(dumpPath, { encoding: 'utf8' });
 const write = (text) => new Promise((ok) => (out.write(text) ? ok() : out.once('drain', ok)));
 const BATCH = 1000;
@@ -51,7 +55,7 @@ for (const table of tables) {
   const pk = columns.filter((c) => c.pk > 0);
   const defs = columns.map((c) => {
     const type = TYPES[(c.type || 'TEXT').toUpperCase().replace(/\(.*$/, '')] ?? 'TEXT';
-    const key = pk.length === 1 && c.pk === 1 && type === 'INTEGER' ? ' PRIMARY KEY' : '';
+    const key = indexes && pk.length === 1 && c.pk === 1 && type === 'INTEGER' ? ' PRIMARY KEY' : '';
     return `${ident(c.name)} ${type}${key}`;
   });
   await write(`CREATE TABLE ${ident(table)} (${defs.join(', ')});\n`);
@@ -67,7 +71,7 @@ for (const table of tables) {
   // The SQLite file's own indexes, its UNIQUE constraints', and its primary
   // key's, except one over the table's integer key alone, which is the key
   const integerKey = pk.length === 1 && defs[columns.indexOf(pk[0])].endsWith(' PRIMARY KEY');
-  for (const index of sqlite.prepare(`PRAGMA index_list(${ident(table)})`).all()) {
+  for (const index of indexes ? sqlite.prepare(`PRAGMA index_list(${ident(table)})`).all() : []) {
     const names = sqlite.prepare(`PRAGMA index_info(${ident(index.name)})`).all().map((c) => c.name);
     if (integerKey && index.unique && names.length === 1 && names[0] === pk[0].name) continue;
     const cols = names.map(ident);
@@ -109,5 +113,5 @@ const manifest = {
   totalBytes: files.reduce((sum, f) => sum + f.size, 0),
   files,
 };
-writeFileSync(join(data, 'files.json'), JSON.stringify(manifest, null, 2));
+writeFileSync(join(data, `files${suffix}.json`), JSON.stringify(manifest, null, 2));
 console.log(`${files.length} files, ${(manifest.totalBytes / 1024 / 1024).toFixed(2)} MB (SQLite ${(manifest.sourceBytes / 1024 / 1024).toFixed(2)} MB)`);
